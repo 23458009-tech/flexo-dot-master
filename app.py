@@ -19,7 +19,7 @@ from PIL import Image
 from scipy import ndimage as ndi
 from skimage.segmentation import slic
 
-APP_VERSION = "3.0 FAST ENGINE"
+APP_VERSION = "3.0.1 FAST ENGINE"
 CHANNELS = ("C", "M", "Y", "K")
 NEON = {
     "C": (0, 235, 255),
@@ -693,28 +693,28 @@ with st.sidebar:
     n_segments = st.slider("Số vùng phân tích (superpixels)", 500, 12000, 5000, 500)
     st.caption("Fast Engine phân vùng trên preview tối đa 1600 px; hiệu chỉnh vẫn áp dụng lên CMYK gốc.")
     compactness = st.slider("Độ bám biên vùng màu", 2.0, 20.0, 8.0, 0.5)
-    min_channel_pct = st.number_input("Mức kênh tối thiểu để nhận diện (%)", 0.0, 100.0, 5.0, 0.5)
-    min_share_pct = st.number_input("Tỷ trọng CMY tối thiểu (%)", 0.0, 100.0, 8.0, 1.0)
-    k_share_pct = st.number_input("Tỷ trọng K tối thiểu trong công thức (%)", 0.0, 100.0, 8.0, 1.0)
+    min_channel_pct = st.number_input("Mức kênh tối thiểu để nhận diện (%)", 0.0, 100.0, 3.0, 0.5)
+    min_share_pct = st.number_input("Tỷ trọng CMY tối thiểu (%)", 0.0, 100.0, 9.0, 1.0)
+    k_share_pct = st.number_input("Tỷ trọng K tối thiểu trong công thức (%)", 0.0, 100.0, 3.0, 1.0)
 
     st.divider()
     st.subheader("Nền trắng")
-    white_min = st.slider("Ngưỡng trắng RGB", 230, 255, 246)
-    white_neutral = st.slider("Sai lệch trung tính RGB tối đa", 0, 40, 12)
-    white_ring_px = st.slider("Bán kính lấy mẫu quanh vùng trắng (px)", 1, 20, 5)
-    white_consensus = st.slider("Đồng thuận công thức quanh vùng trắng", 0.50, 1.00, 0.78, 0.02)
-    white_min_ring_pixels = st.number_input("Số pixel vòng mẫu tối thiểu", 1, 1000, 12, 1)
+    white_min = st.slider("Ngưỡng trắng RGB", 230, 255, 245)
+    white_neutral = st.slider("Sai lệch trung tính RGB tối đa", 0, 40, 20)
+    white_ring_px = st.slider("Bán kính lấy mẫu quanh vùng trắng (px)", 1, 20, 10)
+    white_consensus = st.slider("Đồng thuận công thức quanh vùng trắng", 0.50, 1.00, 0.80, 0.02)
+    white_min_ring_pixels = st.number_input("Số pixel vòng mẫu tối thiểu", 1, 1000, 15, 1)
 
     st.divider()
     st.subheader("BLACK INK CONTROL")
-    black_k_min = st.number_input("K tối thiểu để xét vùng đen (%)", 0.0, 100.0, 8.0, 1.0)
+    black_k_min = st.number_input("K tối thiểu để xét vùng đen (%)", 0.0, 100.0, 75.0, 1.0)
     # FIX: range expanded to 0–100% (was capped at 20%).
     black_chroma_min = st.number_input(
         "CMY tối thiểu để tính kênh chồng (%)",
-        min_value=0.0, max_value=100.0, value=3.0, step=1.0
+        min_value=0.0, max_value=100.0, value=75.0, step=1.0
     )
     black_lum_max = st.slider("Độ sáng RGB tối đa", 0, 255, 100)
-    black_sat_max = st.slider("Độ bão hòa RGB tối đa", 0, 255, 60)
+    black_sat_max = st.slider("Độ bão hòa RGB tối đa", 0, 255, 100)
     black_support_pct = st.number_input("Mực hỗ trợ C hoặc M (%)", 0.0, 100.0, 10.0, 0.5)
 
     st.divider()
@@ -725,7 +725,7 @@ with st.sidebar:
     sparse_mode = st.radio(
         "Cách xử lý tram rải rác",
         ["Chỉ đánh dấu REVIEW", "Tự động xóa cụm nhỏ (cần kiểm tra kỹ)"],
-        index=0
+        index=1
     )
     st.session_state["fdm_auto_remove_sparse"] = (sparse_mode != "Chỉ đánh dấu REVIEW")
 

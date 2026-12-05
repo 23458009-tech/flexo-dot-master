@@ -1,4 +1,4 @@
-# FLEXO DOT MASTER V3.0 FAST ENGINE
+# FLEXO DOT MASTER V3.0.1 FAST ENGINE
 
 ## Cài đặt Windows
 ```powershell
@@ -27,3 +27,12 @@ streamlit run app.py
 - Một số công đoạn nền trắng và mask vẫn cần RAM theo kích thước pixel đã giải nén. Upload 500 MB không đồng nghĩa máy chủ Streamlit Cloud đủ RAM để xử lý mọi TIFF 500 MB.
 - TIFF 16-bit vẫn chỉ REVIEW sau chuẩn hóa 8-bit và khóa xuất sản xuất; PDF/RGB chỉ ước lượng CMYK.
 - Công cụ không thay thế kiểm tra separations, ICC, trapping, minimum dot và RIP proof.
+
+
+## Preset mặc định V3.0.1
+Các giá trị mặc định được đặt theo ảnh thiết lập người dùng cung cấp:
+- Ngưỡng tram tối thiểu 3%; superpixels 5.000; độ bám biên 8.
+- Mức kênh tối thiểu 3%; tỷ trọng CMY 9%; tỷ trọng K 3%.
+- Nền trắng: RGB 245; trung tính tối đa 20; bán kính 10 px; đồng thuận 0,80; tối thiểu 15 pixel vòng mẫu.
+- Black Ink: K tối thiểu 75%; CMY tối thiểu 75%; độ sáng tối đa 100; độ bão hòa tối đa 100; mực hỗ trợ C/M 10%.
+- Adaptive Dot Cleanup: cụm tối đa 8 px; tram trung bình tối đa 15%; mặc định chọn tự động xóa cụm nhỏ.

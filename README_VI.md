@@ -36,3 +36,12 @@ Các giá trị mặc định được đặt theo ảnh thiết lập người 
 - Nền trắng: RGB 245; trung tính tối đa 20; bán kính 10 px; đồng thuận 0,80; tối thiểu 15 pixel vòng mẫu.
 - Black Ink: K tối thiểu 75%; CMY tối thiểu 75%; độ sáng tối đa 100; độ bão hòa tối đa 100; mực hỗ trợ C/M 10%.
 - Adaptive Dot Cleanup: cụm tối đa 8 px; tram trung bình tối đa 15%; mặc định chọn tự động xóa cụm nhỏ.
+
+
+## Green Leaf Color Control (V3.0.2)
+- Mặc định bật nhận diện vùng xanh lá từ dữ liệu device-CMYK.
+- Công thức lá xanh ưu tiên C + Y + K; M bị loại bỏ chỉ trong vùng xanh đã nhận diện để tránh màu xanh tối/sẫm.
+- Không áp dụng cho hoa, quả, nền trắng hoặc vùng đen trung tính.
+- Có tab REVIEW riêng để xem vùng lá xanh.
+- Có thể tắt tùy chọn trong sidebar nếu cần giữ nguyên M.
+- Cần duyệt Neon Review và RIP proof trước sản xuất; đây là phân loại màu theo ngưỡng device-CMYK, không phải phân đoạn ngữ nghĩa AI.

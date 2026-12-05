@@ -19,7 +19,7 @@ from PIL import Image
 from scipy import ndimage as ndi
 from skimage.segmentation import slic
 
-APP_VERSION = "3.0.1 FAST ENGINE"
+APP_VERSION = "3.0.2 FAST ENGINE + GREEN LEAF CONTROL"
 CHANNELS = ("C", "M", "Y", "K")
 NEON = {
     "C": (0, 235, 255),
@@ -405,6 +405,28 @@ def detect_sparse_channel_dots(original, recipe_map, foreground, background,
     return sparse_review, sparse_remove, component_rows
 
 
+def detect_green_leaf_mask_cmyk(cmyk: np.ndarray, foreground: np.ndarray, black_mask: np.ndarray) -> np.ndarray:
+    """Detect green foliage from device-CMYK-derived RGB, without converting the full image to RGB."""
+    c = cmyk[:, :, 0].astype(np.uint16)
+    m = cmyk[:, :, 1].astype(np.uint16)
+    y = cmyk[:, :, 2].astype(np.uint16)
+    k = cmyk[:, :, 3].astype(np.uint16)
+    r = (((255 - c) * (255 - k) + 127) // 255).astype(np.uint8)
+    g = (((255 - m) * (255 - k) + 127) // 255).astype(np.uint8)
+    b = (((255 - y) * (255 - k) + 127) // 255).astype(np.uint8)
+    rgb_min = np.minimum(np.minimum(r, g), b)
+    rgb_max = np.maximum(np.maximum(r, g), b)
+    mask = (
+        (g >= 45)
+        & (g.astype(np.uint16) * 100 >= r.astype(np.uint16) * 108)
+        & (g.astype(np.uint16) * 100 >= b.astype(np.uint16) * 105)
+        & ((rgb_max.astype(np.int16) - rgb_min.astype(np.int16)) >= 25)
+        & foreground
+        & ~black_mask
+    )
+    return mask
+
+
 def analyze_image(src: SourceImage, cfg: dict):
     # Share the immutable source array; only the processed output is duplicated.
     original = src.cmyk
@@ -428,12 +450,26 @@ def analyze_image(src: SourceImage, cfg: dict):
         cfg["min_channel_pct"], cfg["min_share_pct"], cfg["k_share_pct"]
     )
 
+    green_leaf_mask = np.zeros((h, w), dtype=bool)
+    if cfg.get("green_leaf_control", True):
+        green_leaf_mask = detect_green_leaf_mask_cmyk(original, foreground, black_mask)
+        # Green foliage uses C + Y + K; M is suppressed only inside detected green pixels.
+        recipe_map[green_leaf_mask, 0] = True
+        recipe_map[green_leaf_mask, 1] = False
+        recipe_map[green_leaf_mask, 2] = True
+        recipe_map[green_leaf_mask, 3] = True
+
     threshold_sample = max(1, int(math.ceil(cfg["threshold_pct"] * 255.0 / 100.0)))
     low_raise, low_remove = {}, {}
     for ci, ch in enumerate(CHANNELS):
         low = (original[:, :, ci] > 0) & (original[:, :, ci] < threshold_sample)
         low_raise[ch] = low & recipe_map[:, :, ci] & foreground & ~black_mask
         low_remove[ch] = low & ~low_raise[ch] & foreground & ~black_mask
+
+    if cfg.get("green_leaf_control", True):
+        # Remove M even when it is above the general 3% threshold, but only on green foliage.
+        low_remove["M"] |= green_leaf_mask
+        low_raise["M"] &= ~green_leaf_mask
 
     # White internal regions: label once, vote by component in row strips.
     # This replaces one full-image dilation/scan per white component.
@@ -525,6 +561,9 @@ def analyze_image(src: SourceImage, cfg: dict):
 
     for ch in CHANNELS:
         low_remove[ch] &= ~white_fill[ch]
+    if cfg.get("green_leaf_control", True):
+        low_remove["M"] |= green_leaf_mask
+        white_fill["M"] &= ~green_leaf_mask
 
     sparse_review, sparse_remove, sparse_rows = detect_sparse_channel_dots(
         original, recipe_map, foreground, background, black_mask,
@@ -576,6 +615,7 @@ def analyze_image(src: SourceImage, cfg: dict):
         "sparse_rows": sparse_rows,
         "black_mask": black_mask, "black_c": black_c, "black_m": black_m,
         "black_rows": black_rows, "threshold_sample": threshold_sample,
+        "green_leaf_mask": green_leaf_mask,
     }
 
 
@@ -718,6 +758,14 @@ with st.sidebar:
     black_support_pct = st.number_input("Mực hỗ trợ C hoặc M (%)", 0.0, 100.0, 10.0, 0.5)
 
     st.divider()
+    st.subheader("GREEN LEAF COLOR CONTROL")
+    green_leaf_control = st.checkbox(
+        "Ưu tiên lá xanh theo C + Y + K, loại M gây tối",
+        value=True,
+        help="Chỉ tác động lên vùng được nhận diện là xanh lá; không áp dụng cho hoa, quả hoặc nền."
+    )
+
+    st.divider()
     st.subheader("ADAPTIVE DOT CLEANUP")
     st.caption("Phát hiện tram nhỏ/rải rác không thuộc công thức màu cục bộ. Mặc định chỉ đánh dấu REVIEW.")
     sparse_max_component_px = st.number_input("Kích thước cụm tối đa (pixel)", 1, 5000, 8, 1)
@@ -814,6 +862,7 @@ cfg = {
     "black_lum_max": black_lum_max,
     "black_sat_max": black_sat_max,
     "black_support_pct": black_support_pct,
+    "green_leaf_control": green_leaf_control,
     "sparse_max_component_px": int(sparse_max_component_px),
     "sparse_max_component_pct": sparse_max_component_pct,
 }
@@ -872,17 +921,25 @@ review_masks = {
     for ch in CHANNELS
 }
 
-tabs = st.tabs(["Tổng hợp", "C", "M", "Y", "K", "Trắng nội bộ", "Tram rải rác", "Màu đen"])
+tabs = st.tabs(["Tổng hợp", "C", "M", "Y", "K", "Lá xanh", "Trắng nội bộ", "Tram rải rác", "Màu đen"])
 with tabs[0]:
     st.image(overlay_masks(preview_base_arr, review_masks), caption="Neon tổng hợp C/M/Y/K", use_container_width=True)
 for idx, ch in enumerate(CHANNELS, start=1):
     with tabs[idx]:
         st.image(overlay_masks(preview_base_arr, {ch: review_masks[ch]}), caption=f"Kênh {ch} – vùng đề xuất xử lý", use_container_width=True)
 with tabs[5]:
+    green_preview = resize_mask_preview(result["green_leaf_mask"], preview_size)
+    st.image(
+        overlay_masks(preview_base_arr, {"M": green_preview}),
+        caption="Vùng lá xanh: công thức C + Y + K, loại M",
+        use_container_width=True
+    )
+    st.caption(f"Pixel lá xanh được nhận diện: {int(result['green_leaf_mask'].sum()):,}")
+with tabs[6]:
     white_review_preview = resize_mask_preview(result["white_review"], preview_size)
     st.image(white_review_preview.astype(np.uint8) * 255, caption="Vùng trắng nội bộ chưa đủ chắc chắn – cần REVIEW", clamp=True, use_container_width=True)
     st.caption("Vùng được tự động phủ chỉ khi công thức kênh quanh vùng đạt mức đồng thuận đã đặt.")
-with tabs[6]:
+with tabs[7]:
     sparse_preview_masks = {
         ch: resize_mask_preview(result["sparse_review"][ch], preview_size)
         for ch in CHANNELS
@@ -896,7 +953,7 @@ with tabs[6]:
         st.dataframe(sparse_df, use_container_width=True, hide_index=True)
     else:
         st.success("Không phát hiện cụm tram rải rác theo tiêu chí hiện tại.")
-with tabs[7]:
+with tabs[8]:
     black_preview = resize_mask_preview(result["black_mask"], preview_size)
     st.image(black_preview.astype(np.uint8) * 255, caption="Vùng đen nguồn được đề xuất tái cấu trúc", clamp=True, use_container_width=True)
     st.write(f"K + C: {int(result['black_c'].sum()):,} px · K + M: {int(result['black_m'].sum()):,} px")

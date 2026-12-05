@@ -580,6 +580,7 @@ st.subheader("1. Tải file kiểm tra")
 uploaded = st.file_uploader(
     "Chọn TIFF CMYK, TIFF, PNG, JPG hoặc PDF",
     type=["tif", "tiff", "png", "jpg", "jpeg", "pdf"],
+    max_upload_size=500,
     help="Giới hạn upload 500 MB/file. Khuyến nghị TIFF CMYK Separated 8-bit.",
 )
 

@@ -45,3 +45,14 @@ Trên Streamlit Community Cloud chọn repository, branch `main`, main file `app
 - Các thông số tỷ lệ kênh được mở rộng phạm vi 0–100% phù hợp.
 - Thuật toán hiện là phân tích pixel + superpixels + connected components, chưa phải AI phân đoạn ngữ nghĩa. Nó không thể tự hiểu chắc chắn mọi đối tượng như râu, cánh buồm, hoa, highlight. Các vùng mơ hồ cần REVIEW.
 - Cần kiểm tra profile ICC, trapping, minimum dot, plate/press characteristics và RIP proof trước sản xuất.
+
+
+## Fix upload 500 MB (V2.9.1)
+
+V2.9.1 đặt đồng thời:
+- `server.maxUploadSize = 500` trong `.streamlit/config.toml`
+- `max_upload_size=500` trực tiếp trên `st.file_uploader()`
+
+Yêu cầu `streamlit>=1.54` để hỗ trợ tham số `max_upload_size` của widget.
+Đảm bảo `.streamlit/config.toml` nằm ở thư mục gốc repository, cùng cấp `app.py`,
+không nằm trong một thư mục con khác.

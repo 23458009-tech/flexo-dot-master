@@ -273,7 +273,7 @@ def local_recipes(rgb, cmyk, foreground, black_mask, n_segments, compactness,
 
 def detect_sparse_channel_dots(original, recipe_map, foreground, background,
                                black_mask, threshold_pct, max_component_px,
-                               max_component_pct, min_channel_share_pct):
+                               max_component_pct):
     """
     Detect disconnected channel components that do not belong to the local recipe.
     They are REVIEW candidates by default. This is heuristic; it cannot infer semantics.
@@ -380,7 +380,7 @@ def analyze_image(src: SourceImage, cfg: dict):
     sparse_review, sparse_remove, sparse_rows = detect_sparse_channel_dots(
         original, recipe_map, foreground, background, black_mask,
         cfg["threshold_pct"], cfg["sparse_max_component_px"],
-        cfg["sparse_max_component_pct"], cfg["sparse_min_channel_share_pct"]
+        cfg["sparse_max_component_pct"]
     )
 
     processed = original.copy()

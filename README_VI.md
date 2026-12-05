@@ -1,51 +1,47 @@
-# FLEXO DOT MASTER V2.8
+# FLEXO DOT MASTER V2.9
 
 ## Chạy trên Windows
 
-1. Cài Python 3.10–3.12.
-2. Giải nén thư mục.
-3. Mở CMD/PowerShell tại thư mục dự án.
-4. Tạo môi trường ảo:
+Cài Python 3.10–3.12, mở PowerShell tại thư mục dự án:
 
 ```powershell
 py -m venv .venv
 .venv\Scripts\activate
-```
-
-5. Cài thư viện:
-
-```powershell
 python -m pip install --upgrade pip
 pip install -r requirements.txt
-```
-
-6. Chạy ứng dụng:
-
-```powershell
 streamlit run app.py
 ```
 
-Trình duyệt sẽ mở tại http://localhost:8501.
+Mở `http://localhost:8501`.
 
-## Đưa lên Streamlit Community Cloud
+## Triển khai Streamlit Community Cloud
 
-Đẩy `app.py` và `requirements.txt` lên GitHub repository. Trên Streamlit Community Cloud, chọn repository, branch `main`, main file `app.py`, rồi Deploy.
+Đẩy `app.py`, `requirements.txt` và thư mục `.streamlit/config.toml` lên GitHub.
+Trên Streamlit Community Cloud chọn repository, branch `main`, main file `app.py`, sau đó Deploy/Reboot.
 
-## Định dạng đầu vào
+## Định dạng và giới hạn
 
-- Khuyến nghị: TIFF CMYK 8-bit, 4 kênh, Photometric Separated.
-- PNG/JPG/PDF: chỉ dùng để preview và ước lượng CMYK. Không dùng kết quả ước lượng làm separation sản xuất.
-- PDF được render thành RGB theo trang/DPI đã chọn; ứng dụng hiện không đọc trực tiếp PDF separations.
+- Giới hạn upload cấu hình: 500 MB/file.
+- Ưu tiên TIFF CMYK Separated 8-bit.
+- TIFF nén được hỗ trợ khi codec tương ứng có trong `imagecodecs`.
+- TIFF nhiều trang: hiện đọc trang đầu.
+- TIFF 16-bit: phân tích preview sau chuẩn hóa 8-bit; khóa xuất TIFF sản xuất để tránh mất bit-depth.
+- PNG/JPG/PDF: CMYK được ước lượng từ RGB, chỉ dùng REVIEW, không dùng làm separation sản xuất.
+- Giới hạn 500 MB không bảo đảm đủ RAM để xử lý file lớn. TIFF giải nén có thể chiếm nhiều lần dung lượng upload.
 
-## Các quy tắc hiện có
+## Chức năng
 
-- Ngưỡng tram cấu hình mặc định 3%.
-- Pixel dương dưới ngưỡng: nâng kênh thuộc công thức màu cục bộ; kênh không thuộc công thức được đề xuất xóa.
-- Vùng trắng gần trắng không nối với biên ảnh: lấy mẫu công thức màu ở vòng lân cận; nếu đồng thuận đủ cao thì đề xuất phủ theo kênh đó, nếu không thì đưa vào danh sách REVIEW.
-- Nền trắng gần trắng nối với biên ảnh: giữ nguyên.
-- Black Ink Control: phát hiện vùng tối ít bão hòa có K và ít nhất hai kênh CMY; tái cấu trúc thành K=100% + một kênh hỗ trợ C hoặc M, Y=0%.
-- Mọi thao tác hiển thị dưới dạng Neon Review và chỉ tải TIFF khi người dùng xác nhận.
+1. Kiểm tra bốn kênh C/M/Y/K.
+2. Phân tích tram dương dưới ngưỡng tối thiểu; nâng kênh hợp lệ lên ngưỡng hoặc đề xuất xóa kênh không thuộc recipe cục bộ.
+3. Nhận diện nền trắng nối với biên ảnh để giữ 0%.
+4. Tìm vùng trắng nội bộ, phủ theo recipe lân cận khi đạt đồng thuận; vùng mơ hồ đưa vào REVIEW.
+5. BLACK INK CONTROL: vùng tối trung tính có K và ít nhất hai kênh CMY được tái cấu trúc thành K=100% + một kênh hỗ trợ C hoặc M, Y=0%. Đây là heuristic, cần duyệt kỹ.
+6. ADAPTIVE DOT CLEANUP: phát hiện cụm tram nhỏ không thuộc recipe cục bộ. Mặc định chỉ đánh dấu REVIEW. Có tùy chọn tự động xóa cụm nhỏ; chỉ bật sau khi kiểm tra mask.
+7. Neon Review từng kênh và xuất TIFF/mask/CSV khi người dùng duyệt.
 
-## Lưu ý sản xuất
+## Lưu ý kỹ thuật quan trọng
 
-Đây là bộ phân tích pixel/heuristic, chưa phải AI phân đoạn ngữ nghĩa. Không thể tự hiểu chắc chắn râu trắng, áo trắng, highlight hay nền trắng trong mọi ảnh. Các vùng mơ hồ phải được duyệt bằng mask. Cần kiểm tra profile ICC, trapping, minimum dot, plate/press characteristics và RIP proof trước khi in.
+- Thông số "CMY tối thiểu để tính kênh chồng (%)" đã mở rộng 0–100%, mặc định 3%.
+- Các thông số tỷ lệ kênh được mở rộng phạm vi 0–100% phù hợp.
+- Thuật toán hiện là phân tích pixel + superpixels + connected components, chưa phải AI phân đoạn ngữ nghĩa. Nó không thể tự hiểu chắc chắn mọi đối tượng như râu, cánh buồm, hoa, highlight. Các vùng mơ hồ cần REVIEW.
+- Cần kiểm tra profile ICC, trapping, minimum dot, plate/press characteristics và RIP proof trước sản xuất.

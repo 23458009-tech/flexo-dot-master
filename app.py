@@ -1,7 +1,7 @@
-# FLEXO DOT MASTER V2.8 - CMYK Pixel Inspection
-# Streamlit application. Review-first: inspect masks and proposals before exporting.
-# NOTE: RGB/PNG/JPG/PDF inputs do not contain reliable original CMYK separations.
-# For production-grade channel inspection, use an original CMYK TIFF.
+# FLEXO DOT MASTER V2.9 - CMYK Pixel Inspection + Adaptive Dot Cleanup
+# Review-first Streamlit application.
+# TIFF CMYK separated is required for production-oriented CMYK channel analysis.
+# RGB/JPG/PNG and rendered PDF are preview-only; their CMYK values are estimates.
 
 from __future__ import annotations
 
@@ -9,17 +9,17 @@ import io
 import math
 import zipfile
 from dataclasses import dataclass
-from typing import Dict, Tuple, Optional
+from typing import Dict, Tuple
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 import tifffile
-from PIL import Image, ImageDraw
+from PIL import Image
 from scipy import ndimage as ndi
 from skimage.segmentation import slic
 
-APP_VERSION = "2.8"
+APP_VERSION = "2.9"
 CHANNELS = ("C", "M", "Y", "K")
 NEON = {
     "C": (0, 235, 255),
@@ -28,17 +28,17 @@ NEON = {
     "K": (255, 45, 45),
 }
 
+
 st.set_page_config(
     page_title="FLEXO DOT MASTER",
     page_icon="🖨️",
     layout="wide",
     initial_sidebar_state="expanded",
 )
-
 st.markdown(
     """
     <style>
-    .main .block-container {padding-top: 1.5rem; padding-bottom: 2rem;}
+    .main .block-container {padding-top: 1.4rem; padding-bottom: 2rem;}
     div[data-testid="stMetric"] {background: rgba(120,120,120,.06); padding: 12px; border-radius: 10px;}
     </style>
     """,
@@ -56,6 +56,7 @@ class SourceImage:
     dpi_y: float
     source_mode: str
     exact_cmyk: bool
+    export_safe: bool
     warnings: list[str]
 
 
@@ -63,60 +64,105 @@ def pil_rgb_array(image: Image.Image) -> np.ndarray:
     return np.asarray(image.convert("RGB"), dtype=np.uint8)
 
 
-def read_tiff_cmyk(raw: bytes) -> SourceImage:
+def _rational_to_float(value, fallback=72.0):
+    try:
+        if hasattr(value, "numerator") and hasattr(value, "denominator"):
+            return float(value.numerator / value.denominator)
+        if isinstance(value, tuple) and len(value) == 2:
+            return float(value[0] / value[1])
+        return float(value)
+    except Exception:
+        return fallback
+
+
+def read_tiff_cmyk(raw: bytes, page_index: int = 0) -> SourceImage:
+    """Read first selected TIFF page; support planar/contiguous 4-sample CMYK."""
     warnings = []
     with tifffile.TiffFile(io.BytesIO(raw)) as tf:
-        page = tf.pages[0]
+        if not tf.pages:
+            raise ValueError("TIFF không có trang dữ liệu.")
+        if page_index < 0 or page_index >= len(tf.pages):
+            raise ValueError(f"Trang TIFF không hợp lệ: {page_index + 1}.")
+        page = tf.pages[page_index]
         arr = page.asarray()
         photometric = int(page.photometric) if page.photometric is not None else -1
-        xres = page.tags.get("XResolution")
-        yres = page.tags.get("YResolution")
-        unit = page.tags.get("ResolutionUnit")
-        dpi_x = float(xres.value[0] / xres.value[1]) if xres else 72.0
-        dpi_y = float(yres.value[0] / yres.value[1]) if yres else dpi_x
-        if unit and int(unit.value) == 3:  # centimeter -> inch
+        samples = int(getattr(page, "samplesperpixel", 1) or 1)
+        planar = int(getattr(page, "planarconfig", 1) or 1)
+        bits = getattr(page, "bitspersample", None)
+        bits_text = str(bits)
+        xres_tag = page.tags.get("XResolution")
+        yres_tag = page.tags.get("YResolution")
+        unit_tag = page.tags.get("ResolutionUnit")
+        dpi_x = _rational_to_float(xres_tag.value) if xres_tag else 72.0
+        dpi_y = _rational_to_float(yres_tag.value) if yres_tag else dpi_x
+        unit = int(unit_tag.value) if unit_tag else 2
+        if unit == 3:  # pixels per centimeter
             dpi_x *= 2.54
             dpi_y *= 2.54
-        elif unit and int(unit.value) == 1:
+        elif unit == 1:  # no absolute unit
             dpi_x = dpi_y = 72.0
+        page_count = len(tf.pages)
 
-    # Accept contiguous (H,W,4) or planar (4,H,W) TIFF.
+    if page_count > 1:
+        warnings.append(
+            f"TIFF có {page_count} trang; hiện đang đọc trang {page_index + 1}. "
+            "Các trang còn lại chưa được xử lý."
+        )
+    if samples != 4:
+        raise ValueError(
+            f"TIFF có {samples} sample/pixel, không phải 4 kênh CMYK. "
+            f"Photometric={photometric}, shape={arr.shape}."
+        )
+    if photometric != 5:
+        raise ValueError(
+            f"TIFF không được gắn PhotometricInterpretation=Separated (5). "
+            f"Photometric hiện tại={photometric}. Không thể xác nhận đây là CMYK separated."
+        )
+
+    # TIFF separated may be (H,W,4) contiguous or (4,H,W) planar.
     if arr.ndim == 3 and arr.shape[-1] == 4:
         cmyk = arr
     elif arr.ndim == 3 and arr.shape[0] == 4:
         cmyk = np.moveaxis(arr, 0, -1)
     else:
         raise ValueError(
-            f"TIFF không có 4 kênh CMYK rõ ràng. Shape={arr.shape}. "
-            "Hãy dùng TIFF CMYK 8-bit đã tách kênh."
+            f"Không nhận diện được bố cục 4 kênh TIFF. Shape={arr.shape}; planarconfig={planar}."
         )
 
-    if cmyk.dtype != np.uint8:
-        if np.issubdtype(cmyk.dtype, np.integer):
-            maxv = np.iinfo(cmyk.dtype).max
-            cmyk = np.rint(cmyk.astype(np.float32) * 255.0 / maxv).astype(np.uint8)
-            warnings.append("Nguồn không phải 8-bit; đã chuẩn hóa về 8-bit để phân tích.")
-        else:
-            raise ValueError("Chỉ hỗ trợ TIFF CMYK integer 8/16-bit.")
-
-    if photometric != 5:
+    if not np.issubdtype(cmyk.dtype, np.integer):
+        raise ValueError(f"Kiểu dữ liệu TIFF không hỗ trợ: {cmyk.dtype}.")
+    if cmyk.dtype == np.uint8:
+        cmyk8 = np.ascontiguousarray(cmyk)
+        export_safe = True
+    elif cmyk.dtype == np.uint16:
+        # Analysis is normalized to 8-bit. Disable production TIFF export to avoid silently
+        # reducing source bit depth. The original 16-bit file remains unchanged.
+        cmyk8 = np.rint(cmyk.astype(np.float32) / 257.0).clip(0, 255).astype(np.uint8)
+        export_safe = False
         warnings.append(
-            "Tag PhotometricInterpretation không xác nhận Separated/CMYK. "
-            "Hãy xác minh file nguồn trước khi dùng cho RIP."
+            "Nguồn TIFF 16-bit: đã chuẩn hóa về 8-bit để phân tích. "
+            "Đã khóa xuất TIFF sản xuất để tránh làm giảm độ sâu bit."
         )
+    else:
+        maxv = np.iinfo(cmyk.dtype).max
+        cmyk8 = np.rint(cmyk.astype(np.float32) * 255.0 / maxv).clip(0, 255).astype(np.uint8)
+        export_safe = False
+        warnings.append("Nguồn TIFF có độ sâu khác 8-bit; đã chuẩn hóa về 8-bit chỉ để REVIEW.")
 
-    cmyk = np.ascontiguousarray(cmyk)
-    pil = Image.fromarray(cmyk, mode="CMYK")
+    pil = Image.fromarray(cmyk8, mode="CMYK")
     rgb = pil_rgb_array(pil)
-    h, w = cmyk.shape[:2]
-    return SourceImage(cmyk, rgb, w, h, dpi_x, dpi_y, "TIFF CMYK", photometric == 5, warnings)
+    h, w = cmyk8.shape[:2]
+    return SourceImage(
+        cmyk8, rgb, w, h, dpi_x, dpi_y, "TIFF CMYK Separated",
+        True, export_safe, warnings
+    )
 
 
 def read_raster_or_pdf(name: str, raw: bytes, pdf_page: int = 0, pdf_dpi: int = 180) -> SourceImage:
     suffix = name.lower().rsplit(".", 1)[-1]
     warnings = [
         "Nguồn RGB/PDF không bảo đảm giữ được bốn bản tách mực CMYK gốc.",
-        "CMYK trong trường hợp này được ước lượng từ RGB để REVIEW; không dùng làm bản tách mực sản xuất."
+        "CMYK được ước lượng từ RGB chỉ để REVIEW; không dùng làm bản tách mực sản xuất."
     ]
     if suffix == "pdf":
         try:
@@ -133,8 +179,8 @@ def read_raster_or_pdf(name: str, raw: bytes, pdf_page: int = 0, pdf_dpi: int = 
         image = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
         dpi_x = dpi_y = float(pdf_dpi)
         warnings.append(
-            f"Đã render trang {page_index + 1}/{len(doc)} ở {pdf_dpi} DPI. "
-            "PDF render RGB không thay thế được việc đọc separations PDF."
+            f"PDF đã render trang {page_index + 1}/{len(doc)} ở {pdf_dpi} DPI. "
+            "Chưa đọc trực tiếp PDF separations."
         )
     else:
         image = Image.open(io.BytesIO(raw))
@@ -142,22 +188,25 @@ def read_raster_or_pdf(name: str, raw: bytes, pdf_page: int = 0, pdf_dpi: int = 
             cmyk = np.asarray(image, dtype=np.uint8)
             rgb = pil_rgb_array(image)
             h, w = cmyk.shape[:2]
+            warnings.append("Ảnh raster CMYK không có xác nhận TIFF separated; chỉ cho phép REVIEW.")
             return SourceImage(
-                cmyk, rgb, w, h, 72.0, 72.0, "Raster CMYK", False,
-                warnings + ["Raster CMYK không phải TIFF separated; kiểm tra profile/metadata trước khi xuất."]
+                cmyk, rgb, cmyk.shape[1], h, 72.0, 72.0,
+                "Raster CMYK (unverified)", False, False, warnings
             )
         image = image.convert("RGB")
         dpi = image.info.get("dpi", (72, 72))
         dpi_x, dpi_y = float(dpi[0]), float(dpi[1])
 
     rgb = pil_rgb_array(image)
-    # Approximate CMYK values. This is only a visual-review fallback.
     cmyk = np.asarray(image.convert("CMYK"), dtype=np.uint8)
     h, w = cmyk.shape[:2]
-    return SourceImage(cmyk, rgb, w, h, dpi_x, dpi_y, "RGB/PDF -> estimated CMYK", False, warnings)
+    return SourceImage(
+        cmyk, rgb, w, h, dpi_x, dpi_y,
+        "RGB/PDF → estimated CMYK", False, False, warnings
+    )
 
 
-def connected_white_background(rgb: np.ndarray, white_min: int, neutral_range: int) -> Tuple[np.ndarray, np.ndarray]:
+def connected_white_background(rgb: np.ndarray, white_min: int, neutral_range: int):
     mn = rgb.min(axis=2)
     mx = rgb.max(axis=2)
     nearwhite = (mn >= white_min) & ((mx - mn) <= neutral_range)
@@ -170,27 +219,27 @@ def connected_white_background(rgb: np.ndarray, white_min: int, neutral_range: i
     return nearwhite, bg
 
 
-def build_black_mask(rgb: np.ndarray, cmyk: np.ndarray, foreground: np.ndarray,
-                     k_min: float, chroma_min: float, lum_max: float, sat_max: float) -> np.ndarray:
+def build_black_mask(rgb, cmyk, foreground, k_min, chroma_min, lum_max, sat_max):
     cov = cmyk.astype(np.float32) * (100.0 / 255.0)
     lum = 0.2126 * rgb[:, :, 0] + 0.7152 * rgb[:, :, 1] + 0.0722 * rgb[:, :, 2]
     sat = rgb.max(axis=2).astype(np.int16) - rgb.min(axis=2).astype(np.int16)
-    chroma_count = (cov[:, :, :3] >= chroma_min).sum(axis=2)
+    # A zero threshold means "any positive ink", not zero-coverage channels.
+    cmy_present = (cov[:, :, :3] > 0) & (cov[:, :, :3] >= chroma_min)
+    chroma_count = cmy_present.sum(axis=2)
     candidate = (
-        (cov[:, :, 3] >= k_min)
+        (cov[:, :, 3] > 0)
+        & (cov[:, :, 3] >= k_min)
         & (lum <= lum_max)
         & (sat <= sat_max)
         & (chroma_count >= 2)
         & foreground
     )
-    # Close pinholes but do not expand outside source-black candidate.
-    closed = ndi.binary_closing(candidate, structure=np.ones((3, 3), dtype=bool), iterations=1)
-    return candidate & ndi.binary_dilation(closed, structure=np.ones((3, 3), dtype=bool), iterations=1)
+    closed = ndi.binary_closing(candidate, structure=np.ones((3, 3), dtype=bool))
+    return candidate & ndi.binary_dilation(closed, structure=np.ones((3, 3), dtype=bool))
 
 
-def local_recipes(rgb: np.ndarray, cmyk: np.ndarray, foreground: np.ndarray,
-                  black_mask: np.ndarray, n_segments: int, compactness: float,
-                  min_channel_pct: float, min_share_pct: float, k_share_pct: float):
+def local_recipes(rgb, cmyk, foreground, black_mask, n_segments, compactness,
+                  min_channel_pct, min_share_pct, k_share_pct):
     segments = slic(
         rgb, n_segments=int(n_segments), compactness=float(compactness),
         sigma=0.6, start_label=0, channel_axis=-1, convert2lab=True
@@ -198,7 +247,6 @@ def local_recipes(rgb: np.ndarray, cmyk: np.ndarray, foreground: np.ndarray,
     nseg = int(segments.max()) + 1
     cov = cmyk.astype(np.float32) * (100.0 / 255.0)
     active = np.zeros((nseg, 4), dtype=bool)
-    recipe_conf = np.zeros(nseg, dtype=np.float32)
 
     for sid in range(nseg):
         region = (segments == sid) & foreground & ~black_mask
@@ -212,14 +260,59 @@ def local_recipes(rgb: np.ndarray, cmyk: np.ndarray, foreground: np.ndarray,
         cmy_total = float(q80[:3].sum())
         shares = q80[:3] / cmy_total if cmy_total > 1e-8 else np.zeros(3)
         for ci in range(3):
-            active[sid, ci] = (q80[ci] >= min_channel_pct) and (shares[ci] >= min_share_pct / 100.0)
+            active[sid, ci] = (
+                q80[ci] >= min_channel_pct
+                and shares[ci] >= min_share_pct / 100.0
+            )
         active[sid, 3] = (
-            (q80[3] >= min_channel_pct)
-            and (q80[3] / max(float(q80.sum()), 1e-8) >= k_share_pct / 100.0)
+            q80[3] >= min_channel_pct
+            and q80[3] / max(float(q80.sum()), 1e-8) >= k_share_pct / 100.0
         )
-        recipe_conf[sid] = float(np.max(shares)) if cmy_total > 1e-8 else 0.0
+    return segments, active[segments]
 
-    return segments, active[segments], recipe_conf[segments]
+
+def detect_sparse_channel_dots(original, recipe_map, foreground, background,
+                               black_mask, threshold_pct, max_component_px,
+                               max_component_pct, min_channel_share_pct):
+    """
+    Detect disconnected channel components that do not belong to the local recipe.
+    They are REVIEW candidates by default. This is heuristic; it cannot infer semantics.
+    """
+    cov = original.astype(np.float32) * (100.0 / 255.0)
+    h, w = original.shape[:2]
+    sparse_review = {ch: np.zeros((h, w), dtype=bool) for ch in CHANNELS}
+    sparse_remove = {ch: np.zeros((h, w), dtype=bool) for ch in CHANNELS}
+    component_rows = []
+
+    for ci, ch in enumerate(CHANNELS):
+        # Dots at/above threshold that appear in a channel not supported by local recipe.
+        candidate = (
+            (cov[:, :, ci] >= threshold_pct)
+            & ~recipe_map[:, :, ci]
+            & foreground & ~background & ~black_mask
+        )
+        labels, count = ndi.label(candidate)
+        for label_id in range(1, count + 1):
+            comp = labels == label_id
+            area = int(comp.sum())
+            vals = cov[:, :, ci][comp]
+            mean_pct = float(vals.mean()) if area else 0.0
+
+            # Candidate only if physically small and weak in this channel.
+            is_small = area <= max_component_px
+            is_weak = mean_pct <= max_component_pct
+            if is_small and is_weak:
+                sparse_review[ch] |= comp
+                component_rows.append((ch, label_id, area, round(mean_pct, 2), "REVIEW_SPARSE"))
+                # Optional auto-removal is disabled by default and must be explicitly enabled.
+                if st.session_state.get("fdm_auto_remove_sparse", False):
+                    sparse_remove[ch] |= comp
+            elif area <= max_component_px * 3:
+                # Borderline cluster: show for review, never auto-remove.
+                sparse_review[ch] |= comp
+                component_rows.append((ch, label_id, area, round(mean_pct, 2), "REVIEW_BORDERLINE"))
+
+    return sparse_review, sparse_remove, component_rows
 
 
 def analyze_image(src: SourceImage, cfg: dict):
@@ -228,9 +321,7 @@ def analyze_image(src: SourceImage, cfg: dict):
     h, w = original.shape[:2]
     cov = original.astype(np.float32) * (100.0 / 255.0)
 
-    nearwhite, background = connected_white_background(
-        rgb, cfg["white_min"], cfg["white_neutral"]
-    )
+    nearwhite, background = connected_white_background(rgb, cfg["white_min"], cfg["white_neutral"])
     foreground = ~background
 
     black_mask = build_black_mask(
@@ -239,14 +330,12 @@ def analyze_image(src: SourceImage, cfg: dict):
         cfg["black_lum_max"], cfg["black_sat_max"]
     )
 
-    segments, recipe_map, recipe_conf = local_recipes(
+    segments, recipe_map = local_recipes(
         rgb, original, foreground, black_mask,
         cfg["n_segments"], cfg["compactness"],
         cfg["min_channel_pct"], cfg["min_share_pct"], cfg["k_share_pct"]
     )
 
-    # Positive values below threshold are raised only in channels allowed by local recipe.
-    # Other sub-threshold channel contamination is proposed for removal.
     threshold_sample = max(1, int(math.ceil(cfg["threshold_pct"] * 255.0 / 100.0)))
     low_raise, low_remove = {}, {}
     for ci, ch in enumerate(CHANNELS):
@@ -254,13 +343,12 @@ def analyze_image(src: SourceImage, cfg: dict):
         low_raise[ch] = low & recipe_map[:, :, ci] & foreground & ~black_mask
         low_remove[ch] = low & ~low_raise[ch] & foreground & ~black_mask
 
-    # Internal white components: no max-size cutoff. Use surrounding recipe consensus.
-    # Large or ambiguous white objects are retained in a REVIEW mask, not auto-filled.
+    # White internal regions: no upper size limit. Ambiguous regions stay REVIEW.
     white_candidate = nearwhite & ~background
     labels, nlab = ndi.label(white_candidate)
     white_fill = {ch: np.zeros((h, w), dtype=bool) for ch in CHANNELS}
     white_review = np.zeros((h, w), dtype=bool)
-    white_component_rows = []
+    white_rows = []
 
     for cid in range(1, nlab + 1):
         comp = labels == cid
@@ -270,39 +358,41 @@ def analyze_image(src: SourceImage, cfg: dict):
         ring = ndi.binary_dilation(comp, iterations=cfg["white_ring_px"]) & foreground & ~comp & ~black_mask
         if int(ring.sum()) < cfg["white_min_ring_pixels"]:
             white_review |= comp
-            white_component_rows.append((cid, area, 0.0, "REVIEW_RING_TOO_SMALL", (False,)*4))
+            white_rows.append((cid, area, 0.0, "REVIEW_RING_TOO_SMALL", (False,) * 4))
             continue
-
         signatures = recipe_map[ring]
-        # Vote on channel signature, but ignore empty signatures in consensus denominator.
         tuples = [tuple(row.tolist()) for row in signatures]
         counts = pd.Series(tuples).value_counts()
         signature = tuple(counts.index[0])
         consistency = float(counts.iloc[0] / len(tuples))
         if consistency < cfg["white_consensus"] or not any(signature):
             white_review |= comp
-            white_component_rows.append((cid, area, consistency, "REVIEW_AMBIGUOUS", signature))
+            white_rows.append((cid, area, consistency, "REVIEW_AMBIGUOUS", signature))
             continue
-
         for ci, ch in enumerate(CHANNELS):
             if signature[ci]:
                 white_fill[ch] |= comp
-        white_component_rows.append((cid, area, consistency, "FILL", signature))
+        white_rows.append((cid, area, consistency, "FILL", signature))
 
-    # Fill has priority over low-tone removal.
     for ch in CHANNELS:
         low_remove[ch] &= ~white_fill[ch]
 
-    # Proposed corrected CMYK.
+    sparse_review, sparse_remove, sparse_rows = detect_sparse_channel_dots(
+        original, recipe_map, foreground, background, black_mask,
+        cfg["threshold_pct"], cfg["sparse_max_component_px"],
+        cfg["sparse_max_component_pct"], cfg["sparse_min_channel_share_pct"]
+    )
+
     processed = original.copy()
     for ci, ch in enumerate(CHANNELS):
         plane = processed[:, :, ci]
         plane[low_raise[ch]] = threshold_sample
         plane[low_remove[ch]] = 0
         plane[white_fill[ch]] = threshold_sample
+        # Only apply sparse cleanup when the user explicitly chooses auto-remove.
+        plane[sparse_remove[ch]] = 0
 
-    # Black rebuild: K=100% plus exactly one of C or M; Y=0.
-    # Only for dark, low-saturation source regions with K + >=2 CMY channels.
+    # Black rebuild: K=100% + exactly one of C or M; Y=0.
     black_labels, nblack = ndi.label(black_mask)
     black_c = np.zeros((h, w), dtype=bool)
     black_m = np.zeros((h, w), dtype=bool)
@@ -312,9 +402,7 @@ def analyze_image(src: SourceImage, cfg: dict):
         if not comp.any():
             continue
         vals = cov[comp]
-        med_c = float(np.median(vals[:, 0]))
-        med_m = float(np.median(vals[:, 1]))
-        # Choose one support ink by the stronger original C/M component.
+        med_c, med_m = float(np.median(vals[:, 0])), float(np.median(vals[:, 1]))
         if med_c >= med_m:
             black_c |= comp
             support = "C"
@@ -323,7 +411,6 @@ def analyze_image(src: SourceImage, cfg: dict):
             support = "M"
         black_rows.append((lab, int(comp.sum()), support, med_c, med_m))
 
-    # Rebuild only the detected source-black mask; all other pixels retain prior proposals.
     processed[:, :, 0][black_mask] = 0
     processed[:, :, 1][black_mask] = 0
     processed[:, :, 2][black_mask] = 0
@@ -337,7 +424,9 @@ def analyze_image(src: SourceImage, cfg: dict):
         "segments": segments, "recipe_map": recipe_map,
         "low_raise": low_raise, "low_remove": low_remove,
         "white_fill": white_fill, "white_review": white_review,
-        "white_rows": white_component_rows,
+        "white_rows": white_rows,
+        "sparse_review": sparse_review, "sparse_remove": sparse_remove,
+        "sparse_rows": sparse_rows,
         "black_mask": black_mask, "black_c": black_c, "black_m": black_m,
         "black_rows": black_rows, "threshold_sample": threshold_sample,
     }
@@ -360,11 +449,9 @@ def tiff_bytes(cmyk: np.ndarray, dpi_x: float, dpi_y: float) -> bytes:
     buf = io.BytesIO()
     tifffile.imwrite(
         buf, cmyk.astype(np.uint8),
-        photometric="separated",
-        planarconfig="contig",
+        photometric="separated", planarconfig="contig",
         resolution=(float(dpi_x), float(dpi_y)),
-        resolutionunit="INCH",
-        metadata={"axes": "YXS"},
+        resolutionunit="INCH", metadata={"axes": "YXS"},
     )
     return buf.getvalue()
 
@@ -376,60 +463,61 @@ def mask_png_bytes(mask: np.ndarray) -> bytes:
     return b.getvalue()
 
 
-def report_tables(result: dict) -> Tuple[pd.DataFrame, pd.DataFrame]:
+def report_tables(result: dict):
     stats = []
     for ch in CHANNELS:
-        raised = result["low_raise"][ch]
-        removed = result["low_remove"][ch]
-        filled = result["white_fill"][ch]
         ci = CHANNELS.index(ch)
-        changed = result["original"][:, :, ci] != result["processed"][:, :, ci]
         stats.append({
             "Kênh": ch,
-            "Tram thấp nâng lên ngưỡng": int(raised.sum()),
-            "Tram tạp dưới ngưỡng đề xuất xóa": int(removed.sum()),
-            "Vùng trắng nội bộ đề xuất phủ": int(filled.sum()),
-            "Tổng pixel-kênh thay đổi": int(changed.sum()),
+            "Tram thấp nâng lên ngưỡng": int(result["low_raise"][ch].sum()),
+            "Tram tạp dưới ngưỡng đề xuất xóa": int(result["low_remove"][ch].sum()),
+            "Vùng trắng nội bộ đề xuất phủ": int(result["white_fill"][ch].sum()),
+            "Tram rải rác cần REVIEW": int(result["sparse_review"][ch].sum()),
+            "Tram rải rác tự động xóa": int(result["sparse_remove"][ch].sum()),
+            "Tổng pixel-kênh thay đổi": int((result["original"][:, :, ci] != result["processed"][:, :, ci]).sum()),
         })
     stats_df = pd.DataFrame(stats)
 
-    white_rows = []
-    for cid, area, consistency, status, signature in result["white_rows"]:
-        white_rows.append({
-            "Cụm": cid, "Diện tích_px": area,
-            "Đồng thuận_công_thức": round(consistency, 4),
+    white_df = pd.DataFrame([
+        {
+            "Cụm": cid, "Diện_tích_px": area,
+            "Đồng_thuận_công_thức": round(consistency, 4),
             "Trạng_thái": status,
-            "C": signature[0], "M": signature[1],
-            "Y": signature[2], "K": signature[3],
-        })
-    white_df = pd.DataFrame(white_rows)
-    return stats_df, white_df
+            "C": sig[0], "M": sig[1], "Y": sig[2], "K": sig[3],
+        }
+        for cid, area, consistency, status, sig in result["white_rows"]
+    ])
+
+    sparse_df = pd.DataFrame([
+        {"Kênh": ch, "Cụm": lab, "Diện_tích_px": area,
+         "Tram_trung_bình_pct": mean_pct, "Trạng_thái": status}
+        for ch, lab, area, mean_pct, status in result["sparse_rows"]
+    ])
+    return stats_df, white_df, sparse_df
 
 
-def build_bundle(src: SourceImage, result: dict, stats_df: pd.DataFrame, white_df: pd.DataFrame) -> bytes:
-    files = {}
-    files["corrected_CMYK.tif"] = tiff_bytes(result["processed"], src.dpi_x, src.dpi_y)
-    preview_buf = io.BytesIO()
-    make_rgb(result["original"]).save(preview_buf, format="PNG")
-    files["original_preview.png"] = preview_buf.getvalue()
-    after_buf = io.BytesIO()
-    make_rgb(result["processed"]).save(after_buf, format="PNG")
-    files["corrected_preview.png"] = after_buf.getvalue()
+def build_bundle(src, result, stats_df, white_df, sparse_df):
+    files = {"corrected_CMYK.tif": tiff_bytes(result["processed"], src.dpi_x, src.dpi_y)}
     for ch in CHANNELS:
         files[f"raise_{ch}.png"] = mask_png_bytes(result["low_raise"][ch])
-        files[f"remove_noise_{ch}.png"] = mask_png_bytes(result["low_remove"][ch])
+        files[f"remove_low_{ch}.png"] = mask_png_bytes(result["low_remove"][ch])
         files[f"white_fill_{ch}.png"] = mask_png_bytes(result["white_fill"][ch])
+        files[f"sparse_review_{ch}.png"] = mask_png_bytes(result["sparse_review"][ch])
+        files[f"sparse_remove_{ch}.png"] = mask_png_bytes(result["sparse_remove"][ch])
     files["white_review_required.png"] = mask_png_bytes(result["white_review"])
     files["background_preserved.png"] = mask_png_bytes(result["background"])
     files["black_rebuild.png"] = mask_png_bytes(result["black_mask"])
     files["black_support_C.png"] = mask_png_bytes(result["black_c"])
     files["black_support_M.png"] = mask_png_bytes(result["black_m"])
-    csv_buf = io.StringIO()
-    stats_df.to_csv(csv_buf, index=False)
-    files["channel_statistics.csv"] = csv_buf.getvalue().encode("utf-8-sig")
-    white_buf = io.StringIO()
-    white_df.to_csv(white_buf, index=False)
-    files["white_components_review.csv"] = white_buf.getvalue().encode("utf-8-sig")
+
+    for name, df in [
+        ("channel_statistics.csv", stats_df),
+        ("white_components_review.csv", white_df),
+        ("sparse_dot_review.csv", sparse_df),
+    ]:
+        buf = io.StringIO()
+        df.to_csv(buf, index=False)
+        files[name] = buf.getvalue().encode("utf-8-sig")
 
     zbuf = io.BytesIO()
     with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -438,64 +526,90 @@ def build_bundle(src: SourceImage, result: dict, stats_df: pd.DataFrame, white_d
     return zbuf.getvalue()
 
 
-# ------------------------------- UI -----------------------------------------
+# ------------------------------- USER INTERFACE ------------------------------
 st.title("🖨️ FLEXO DOT MASTER")
-st.caption(f"V{APP_VERSION} · CMYK Pixel Inspection · Neon Review · Controlled Correction")
+st.caption(f"V{APP_VERSION} · CMYK Pixel Inspection · Internal White Fill · Adaptive Dot Cleanup · Neon Review")
 
 with st.sidebar:
     st.header("Thiết lập phân tích")
-    threshold_pct = st.number_input("Ngưỡng tram tối thiểu (%)", 0.5, 10.0, 3.0, 0.1)
-    st.caption("Giá trị sample 8-bit được làm tròn lên để đạt ít nhất ngưỡng đã chọn.")
-    n_segments = st.slider("Số vùng phân tích (superpixels)", 1000, 30000, 12000, 1000)
+    threshold_pct = st.number_input("Ngưỡng tram tối thiểu (%)", 0.1, 20.0, 3.0, 0.1)
+    st.caption("Pixel 8-bit được làm tròn lên để đạt ít nhất ngưỡng đã chọn.")
+    n_segments = st.slider("Số vùng phân tích (superpixels)", 1000, 30000, 15000, 1000)
     compactness = st.slider("Độ bám biên vùng màu", 2.0, 20.0, 8.0, 0.5)
-    min_channel_pct = st.number_input("Mức kênh tối thiểu để nhận diện (%)", 1.0, 20.0, 4.0, 0.5)
-    min_share_pct = st.number_input("Tỷ trọng CMY tối thiểu (%)", 1.0, 50.0, 8.0, 1.0)
-    k_share_pct = st.number_input("Tỷ trọng K tối thiểu trong công thức (%)", 1.0, 80.0, 8.0, 1.0)
+    min_channel_pct = st.number_input("Mức kênh tối thiểu để nhận diện (%)", 0.0, 100.0, 5.0, 0.5)
+    min_share_pct = st.number_input("Tỷ trọng CMY tối thiểu (%)", 0.0, 100.0, 8.0, 1.0)
+    k_share_pct = st.number_input("Tỷ trọng K tối thiểu trong công thức (%)", 0.0, 100.0, 8.0, 1.0)
 
     st.divider()
     st.subheader("Nền trắng")
     white_min = st.slider("Ngưỡng trắng RGB", 230, 255, 246)
     white_neutral = st.slider("Sai lệch trung tính RGB tối đa", 0, 40, 12)
-    white_ring_px = st.slider("Bán kính lấy mẫu quanh vùng trắng (px)", 1, 12, 3)
+    white_ring_px = st.slider("Bán kính lấy mẫu quanh vùng trắng (px)", 1, 20, 5)
     white_consensus = st.slider("Đồng thuận công thức quanh vùng trắng", 0.50, 1.00, 0.78, 0.02)
-    white_min_ring_pixels = st.number_input("Số pixel vòng mẫu tối thiểu", 4, 500, 8, 1)
+    white_min_ring_pixels = st.number_input("Số pixel vòng mẫu tối thiểu", 1, 1000, 12, 1)
 
     st.divider()
     st.subheader("BLACK INK CONTROL")
-    black_k_min = st.number_input("K tối thiểu để xét vùng đen (%)", 1.0, 100.0, 8.0, 1.0)
-    black_chroma_min = st.number_input("CMY tối thiểu để tính kênh chồng (%)", 1.0, 20.0, 3.0, 0.5)
-    black_lum_max = st.slider("Độ sáng RGB tối đa", 20, 180, 125)
-    black_sat_max = st.slider("Độ bão hòa RGB tối đa", 5, 150, 75)
-    black_support_pct = st.number_input("Mực hỗ trợ C hoặc M (%)", 1.0, 30.0, 10.0, 0.5)
+    black_k_min = st.number_input("K tối thiểu để xét vùng đen (%)", 0.0, 100.0, 8.0, 1.0)
+    # FIX: range expanded to 0–100% (was capped at 20%).
+    black_chroma_min = st.number_input(
+        "CMY tối thiểu để tính kênh chồng (%)",
+        min_value=0.0, max_value=100.0, value=3.0, step=1.0
+    )
+    black_lum_max = st.slider("Độ sáng RGB tối đa", 0, 255, 100)
+    black_sat_max = st.slider("Độ bão hòa RGB tối đa", 0, 255, 60)
+    black_support_pct = st.number_input("Mực hỗ trợ C hoặc M (%)", 0.0, 100.0, 10.0, 0.5)
 
     st.divider()
-    st.caption("Màu Neon: C=cya​n, M=magenta, Y=yellow, K=red.")
+    st.subheader("ADAPTIVE DOT CLEANUP")
+    st.caption("Phát hiện tram nhỏ/rải rác không thuộc công thức màu cục bộ. Mặc định chỉ đánh dấu REVIEW.")
+    sparse_max_component_px = st.number_input("Kích thước cụm tối đa (pixel)", 1, 5000, 8, 1)
+    sparse_max_component_pct = st.number_input("Tram trung bình tối đa để xem là lẻ tẻ (%)", 0.0, 100.0, 15.0, 0.5)
+    sparse_mode = st.radio(
+        "Cách xử lý tram rải rác",
+        ["Chỉ đánh dấu REVIEW", "Tự động xóa cụm nhỏ (cần kiểm tra kỹ)"],
+        index=0
+    )
+    st.session_state["fdm_auto_remove_sparse"] = (sparse_mode != "Chỉ đánh dấu REVIEW")
+
+    st.divider()
+    st.caption("Neon: C = cyan, M = magenta, Y = yellow, K = đỏ.")
 
 
 st.subheader("1. Tải file kiểm tra")
 uploaded = st.file_uploader(
     "Chọn TIFF CMYK, TIFF, PNG, JPG hoặc PDF",
     type=["tif", "tiff", "png", "jpg", "jpeg", "pdf"],
-    help="Khuyến nghị TIFF CMYK 8-bit gốc để kiểm tra đúng từng kênh mực."
+    help="Giới hạn upload 500 MB/file. Khuyến nghị TIFF CMYK Separated 8-bit.",
 )
 
 if uploaded is None:
-    st.info("Tải file lên để bắt đầu. Muốn kiểm tra chính xác separations, hãy dùng TIFF CMYK gốc.")
+    st.info("Tải file lên để bắt đầu. TIFF CMYK Separated 8-bit là định dạng ưu tiên.")
     st.stop()
 
 raw = uploaded.getvalue()
-suffix = uploaded.name.lower().rsplit(".", 1)[-1]
+if len(raw) > 500 * 1024 * 1024:
+    st.error("File vượt quá giới hạn 500 MB.")
+    st.stop()
 
-pdf_page = 0
-pdf_dpi = 180
+suffix = uploaded.name.lower().rsplit(".", 1)[-1]
+upload_signature = (uploaded.name, len(raw), raw[:64], raw[-64:] if len(raw) >= 64 else raw)
+if st.session_state.get("fdm_upload_signature") != upload_signature:
+    st.session_state.pop("fdm_result", None)
+    st.session_state.pop("fdm_src", None)
+    st.session_state.pop("fdm_cfg", None)
+    st.session_state.pop("fdm_approve_export", None)
+    st.session_state["fdm_upload_signature"] = upload_signature
+
+pdf_page, pdf_dpi = 0, 180
 if suffix == "pdf":
     try:
         import fitz
         pdf_doc = fitz.open(stream=raw, filetype="pdf")
-        colp1, colp2 = st.columns(2)
-        with colp1:
+        c1, c2 = st.columns(2)
+        with c1:
             pdf_page = st.number_input("Trang PDF", 1, len(pdf_doc), 1) - 1
-        with colp2:
+        with c2:
             pdf_dpi = st.select_slider("DPI render PDF", options=[100, 150, 180, 240, 300], value=180)
     except Exception as e:
         st.error(f"Không đọc được PDF: {e}")
@@ -503,7 +617,7 @@ if suffix == "pdf":
 
 try:
     if suffix in ("tif", "tiff"):
-        src = read_tiff_cmyk(raw)
+        src = read_tiff_cmyk(raw, page_index=0)
     else:
         src = read_raster_or_pdf(uploaded.name, raw, int(pdf_page), int(pdf_dpi))
 except Exception as e:
@@ -517,7 +631,7 @@ m1, m2, m3, m4 = st.columns(4)
 m1.metric("Kích thước", f"{src.width:,} × {src.height:,} px")
 m2.metric("Nguồn", src.source_mode)
 m3.metric("DPI X / Y", f"{src.dpi_x:.0f} / {src.dpi_y:.0f}")
-m4.metric("CMYK gốc xác thực", "Có" if src.exact_cmyk else "Không")
+m4.metric("CMYK separated", "Có" if src.exact_cmyk else "Không")
 
 cfg = {
     "threshold_pct": threshold_pct,
@@ -536,37 +650,42 @@ cfg = {
     "black_lum_max": black_lum_max,
     "black_sat_max": black_sat_max,
     "black_support_pct": black_support_pct,
+    "sparse_max_component_px": int(sparse_max_component_px),
+    "sparse_max_component_pct": sparse_max_component_pct,
 }
 
-run = st.button("🔍 PHÂN TÍCH CMYK", type="primary", use_container_width=True)
-if run:
-    with st.spinner("Đang phân vùng màu, phân tích 4 kênh và lập bản đồ Neon..."):
-        st.session_state["fdm_result"] = analyze_image(src, cfg)
-        st.session_state["fdm_src"] = src
-        st.session_state["fdm_cfg"] = cfg
+if st.button("🔍 PHÂN TÍCH CMYK", type="primary", use_container_width=True):
+    with st.spinner("Đang phân vùng ảnh, kiểm tra CMYK và tìm tram rải rác..."):
+        try:
+            st.session_state["fdm_result"] = analyze_image(src, cfg)
+            st.session_state["fdm_src"] = src
+            st.session_state["fdm_cfg"] = cfg
+            st.session_state["fdm_filename"] = uploaded.name
+        except Exception as e:
+            st.error(f"Lỗi trong quá trình phân tích: {e}")
+            st.stop()
 
 if "fdm_result" not in st.session_state:
-    st.info("Nhấn **PHÂN TÍCH CMYK** để bắt đầu kiểm tra.")
+    st.info("Nhấn **PHÂN TÍCH CMYK** để bắt đầu.")
     st.stop()
 
 result = st.session_state["fdm_result"]
 src_saved = st.session_state["fdm_src"]
-stats_df, white_df = report_tables(result)
+stats_df, white_df, sparse_df = report_tables(result)
 
 st.divider()
 st.subheader("2. Kết quả phân tích")
-stats_view = stats_df.copy()
-st.dataframe(stats_view, use_container_width=True, hide_index=True)
-
+st.dataframe(stats_df, use_container_width=True, hide_index=True)
 total_white_fill = sum(int(result["white_fill"][ch].sum()) for ch in CHANNELS)
 white_review_pixels = int(result["white_review"].sum())
-black_pixels = int(result["black_mask"].sum())
+sparse_review_pixels = sum(int(result["sparse_review"][ch].sum()) for ch in CHANNELS)
+sparse_removed_pixels = sum(int(result["sparse_remove"][ch].sum()) for ch in CHANNELS)
 
 k1, k2, k3, k4 = st.columns(4)
-k1.metric("Pixel trắng được đề xuất phủ", f"{total_white_fill:,}")
-k2.metric("Pixel trắng cần duyệt", f"{white_review_pixels:,}")
-k3.metric("Pixel vùng đen tái cấu trúc", f"{black_pixels:,}")
-k4.metric("Ngưỡng sample", f'{result["threshold_sample"]}/255')
+k1.metric("Pixel trắng đề xuất phủ", f"{total_white_fill:,}")
+k2.metric("Pixel trắng cần REVIEW", f"{white_review_pixels:,}")
+k3.metric("Pixel tram rải rác REVIEW", f"{sparse_review_pixels:,}")
+k4.metric("Pixel tram rải rác đã xóa", f"{sparse_removed_pixels:,}")
 
 st.subheader("3. Neon Review")
 review_masks = {}
@@ -575,30 +694,32 @@ for ch in CHANNELS:
         result["low_raise"][ch]
         | result["low_remove"][ch]
         | result["white_fill"][ch]
+        | result["sparse_review"][ch]
     )
     if ch == "K":
         review_masks[ch] |= result["black_mask"]
 
-tab_all, tab_c, tab_m, tab_y, tab_k, tab_white, tab_black = st.tabs(
-    ["Tổng hợp", "C", "M", "Y", "K", "Trắng nội bộ", "Màu đen"]
-)
-
-with tab_all:
-    all_masks = {ch: review_masks[ch] for ch in CHANNELS}
-    st.image(overlay_masks(src_saved.rgb, all_masks), caption="Neon tổng hợp: C / M / Y / K", use_container_width=True)
-with tab_c:
-    st.image(overlay_masks(src_saved.rgb, {"C": review_masks["C"]}), caption="Cyan – vùng đề xuất xử lý", use_container_width=True)
-with tab_m:
-    st.image(overlay_masks(src_saved.rgb, {"M": review_masks["M"]}), caption="Magenta – vùng đề xuất xử lý", use_container_width=True)
-with tab_y:
-    st.image(overlay_masks(src_saved.rgb, {"Y": review_masks["Y"]}), caption="Yellow – vùng đề xuất xử lý", use_container_width=True)
-with tab_k:
-    st.image(overlay_masks(src_saved.rgb, {"K": review_masks["K"]}), caption="Black – vùng đề xuất xử lý", use_container_width=True)
-with tab_white:
-    st.image(result["white_review"], caption="Trắng nội bộ chưa đủ chắc chắn – cần duyệt", clamp=True, use_container_width=True)
-    st.caption("Vùng trắng được phủ tự động theo đồng thuận công thức màu được đặt ở Sidebar.")
-with tab_black:
-    st.image(result["black_mask"], caption="Vùng đen nguồn được đề xuất tái cấu trúc", clamp=True, use_container_width=True)
+tabs = st.tabs(["Tổng hợp", "C", "M", "Y", "K", "Trắng nội bộ", "Tram rải rác", "Màu đen"])
+with tabs[0]:
+    st.image(overlay_masks(src_saved.rgb, review_masks), caption="Neon tổng hợp C/M/Y/K", use_container_width=True)
+for idx, ch in enumerate(CHANNELS, start=1):
+    with tabs[idx]:
+        st.image(overlay_masks(src_saved.rgb, {ch: review_masks[ch]}), caption=f"Kênh {ch} – vùng đề xuất xử lý", use_container_width=True)
+with tabs[5]:
+    st.image(result["white_review"].astype(np.uint8) * 255, caption="Vùng trắng nội bộ chưa đủ chắc chắn – cần REVIEW", clamp=True, use_container_width=True)
+    st.caption("Vùng được tự động phủ chỉ khi công thức kênh quanh vùng đạt mức đồng thuận đã đặt.")
+with tabs[6]:
+    st.image(
+        overlay_masks(src_saved.rgb, result["sparse_review"]),
+        caption="Neon tram rải rác không thuộc công thức cục bộ",
+        use_container_width=True
+    )
+    if len(sparse_df):
+        st.dataframe(sparse_df, use_container_width=True, hide_index=True)
+    else:
+        st.success("Không phát hiện cụm tram rải rác theo tiêu chí hiện tại.")
+with tabs[7]:
+    st.image(result["black_mask"].astype(np.uint8) * 255, caption="Vùng đen nguồn được đề xuất tái cấu trúc", clamp=True, use_container_width=True)
     st.write(f"K + C: {int(result['black_c'].sum()):,} px · K + M: {int(result['black_m'].sum()):,} px")
 
 st.subheader("4. So sánh ảnh gốc và ảnh sau đề xuất")
@@ -608,58 +729,56 @@ with col1:
 with col2:
     st.image(make_rgb(result["processed"]), caption="Ảnh sau đề xuất – preview RGB", use_container_width=True)
 
-st.subheader("5. Kiểm tra vùng trắng chưa tự động phủ")
+st.subheader("5. Kiểm tra vùng trắng nội bộ")
 if len(white_df):
     st.dataframe(white_df, use_container_width=True, hide_index=True)
 else:
-    st.success("Không có cụm trắng nội bộ cần duyệt theo bộ lọc hiện tại.")
+    st.success("Không có cụm trắng nội bộ cần REVIEW theo bộ lọc hiện tại.")
 
 st.warning(
-    "Đây là công cụ hỗ trợ kiểm tra pixel và đề xuất xử lý. "
-    "Không tự động chứng nhận file đạt chuẩn flexo. Hãy kiểm tra separations, trapping, "
-    "minimum dot, plate/press characteristics và RIP proof trước sản xuất."
+    "Đây là công cụ phân tích pixel và heuristic theo công thức màu cục bộ, chưa phải AI hiểu ngữ nghĩa đối tượng. "
+    "Không tự động chứng nhận file đạt chuẩn flexo. Cần duyệt Neon Review, separations và RIP proof trước sản xuất."
 )
 
-st.subheader("6. Xuất file sau khi duyệt")
+st.subheader("6. Xuất kết quả sau khi duyệt")
 if not src_saved.exact_cmyk:
-    st.error("File hiện tại không được xác nhận là TIFF CMYK separated. Chỉ xuất báo cáo/preview; không xuất TIFF này làm bản tách mực sản xuất.")
+    st.error("Nguồn không được xác nhận là TIFF CMYK Separated. Chỉ xuất preview/báo cáo; không xuất làm bản tách mực sản xuất.")
+elif not src_saved.export_safe:
+    st.error("Nguồn không phải CMYK 8-bit. Để bảo toàn độ sâu bit, V2.9 khóa xuất TIFF sản xuất từ bản phân tích 8-bit.")
 else:
-    st.checkbox(
-        "Tôi đã xem Neon Review và chấp nhận các đề xuất tự động (các vùng trắng REVIEW vẫn cần kiểm tra riêng).",
+    approved = st.checkbox(
+        "Tôi đã duyệt Neon Review. Tôi hiểu rằng vùng trắng REVIEW chưa được tự động phủ và tram rải rác mặc định chỉ được đánh dấu.",
         key="fdm_approve_export"
     )
-    if st.session_state.get("fdm_approve_export", False):
-        corrected_bytes = tiff_bytes(result["processed"], src_saved.dpi_x, src_saved.dpi_y)
+    if approved:
         st.download_button(
             "⬇️ TẢI TIFF CMYK ĐÃ XỬ LÝ",
-            data=corrected_bytes,
-            file_name="FLEXO_DOT_MASTER_V2_8_CORRECTED_CMYK.tif",
+            data=tiff_bytes(result["processed"], src_saved.dpi_x, src_saved.dpi_y),
+            file_name="FLEXO_DOT_MASTER_V2_9_CORRECTED_CMYK.tif",
             mime="image/tiff",
             use_container_width=True,
         )
         st.download_button(
-            "⬇️ TẢI ZIP: TIFF + MẶT NẠ + BÁO CÁO",
-            data=build_bundle(src_saved, result, stats_df, white_df),
-            file_name="FLEXO_DOT_MASTER_V2_8_REVIEW_PACKAGE.zip",
+            "⬇️ TẢI ZIP: TIFF + MASK + BÁO CÁO",
+            data=build_bundle(src_saved, result, stats_df, white_df, sparse_df),
+            file_name="FLEXO_DOT_MASTER_V2_9_REVIEW_PACKAGE.zip",
             mime="application/zip",
             use_container_width=True,
         )
 
-# Always allow report and mask exports for review.
-st.download_button(
-    "Tải báo cáo kênh CSV",
-    data=stats_df.to_csv(index=False).encode("utf-8-sig"),
-    file_name="FLEXO_DOT_MASTER_CHANNEL_REPORT.csv",
-    mime="text/csv",
-)
-st.download_button(
-    "Tải báo cáo cụm trắng CSV",
-    data=white_df.to_csv(index=False).encode("utf-8-sig"),
-    file_name="FLEXO_DOT_MASTER_WHITE_REVIEW.csv",
-    mime="text/csv",
-)
+c1, c2, c3 = st.columns(3)
+with c1:
+    st.download_button("Tải báo cáo CMYK CSV", stats_df.to_csv(index=False).encode("utf-8-sig"),
+                       "FLEXO_DOT_MASTER_CHANNEL_REPORT.csv", "text/csv")
+with c2:
+    st.download_button("Tải báo cáo vùng trắng CSV", white_df.to_csv(index=False).encode("utf-8-sig"),
+                       "FLEXO_DOT_MASTER_WHITE_REVIEW.csv", "text/csv")
+with c3:
+    st.download_button("Tải báo cáo tram rải rác CSV", sparse_df.to_csv(index=False).encode("utf-8-sig"),
+                       "FLEXO_DOT_MASTER_SPARSE_DOT_REVIEW.csv", "text/csv")
 
 st.caption(
-    "FLEXO DOT MASTER V2.8 · Review-first · 3% target is represented by the nearest 8-bit sample "
-    "at or above threshold (3% ≈ 8/255 = 3.14%)."
+    "V2.9 · Upload limit 500 MB/file (máy chủ cần đủ RAM). "
+    "3% trên TIFF 8-bit được làm tròn lên 8/255 ≈ 3,14%. "
+    "Với PDF/RGB, CMYK chỉ là ước lượng để REVIEW."
 )

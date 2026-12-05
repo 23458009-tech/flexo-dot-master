@@ -19,7 +19,7 @@ from PIL import Image
 from scipy import ndimage as ndi
 from skimage.segmentation import slic
 
-APP_VERSION = "2.9"
+APP_VERSION = "3.0 FAST ENGINE"
 CHANNELS = ("C", "M", "Y", "K")
 NEON = {
     "C": (0, 235, 255),
@@ -78,7 +78,10 @@ def _rational_to_float(value, fallback=72.0):
 def read_tiff_cmyk(raw: bytes, page_index: int = 0) -> SourceImage:
     """Read first selected TIFF page; support planar/contiguous 4-sample CMYK."""
     warnings = []
-    with tifffile.TiffFile(io.BytesIO(raw)) as tf:
+    # UploadedFile is already a seekable file object; read it directly to avoid
+    # making another 100–300 MB BytesIO copy. Bytes are still accepted for tests.
+    tiff_source = raw if hasattr(raw, "read") and hasattr(raw, "seek") else io.BytesIO(raw)
+    with tifffile.TiffFile(tiff_source) as tf:
         if not tf.pages:
             raise ValueError("TIFF không có trang dữ liệu.")
         if page_index < 0 or page_index >= len(tf.pages):
@@ -150,8 +153,11 @@ def read_tiff_cmyk(raw: bytes, page_index: int = 0) -> SourceImage:
         warnings.append("Nguồn TIFF có độ sâu khác 8-bit; đã chuẩn hóa về 8-bit chỉ để REVIEW.")
 
     pil = Image.fromarray(cmyk8, mode="CMYK")
-    rgb = pil_rgb_array(pil)
     h, w = cmyk8.shape[:2]
+    preview = pil.copy()
+    preview.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+    rgb = pil_rgb_array(preview)
+    del preview, pil
     return SourceImage(
         cmyk8, rgb, w, h, dpi_x, dpi_y, "TIFF CMYK Separated",
         True, export_safe, warnings
@@ -186,7 +192,10 @@ def read_raster_or_pdf(name: str, raw: bytes, pdf_page: int = 0, pdf_dpi: int = 
         image = Image.open(io.BytesIO(raw))
         if image.mode == "CMYK":
             cmyk = np.asarray(image, dtype=np.uint8)
-            rgb = pil_rgb_array(image)
+            preview = image.copy()
+            preview.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+            rgb = pil_rgb_array(preview)
+            del preview
             h, w = cmyk.shape[:2]
             warnings.append("Ảnh raster CMYK không có xác nhận TIFF separated; chỉ cho phép REVIEW.")
             return SourceImage(
@@ -197,8 +206,11 @@ def read_raster_or_pdf(name: str, raw: bytes, pdf_page: int = 0, pdf_dpi: int = 
         dpi = image.info.get("dpi", (72, 72))
         dpi_x, dpi_y = float(dpi[0]), float(dpi[1])
 
-    rgb = pil_rgb_array(image)
     cmyk = np.asarray(image.convert("CMYK"), dtype=np.uint8)
+    preview = image.copy()
+    preview.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+    rgb = pil_rgb_array(preview)
+    del preview
     h, w = cmyk.shape[:2]
     return SourceImage(
         cmyk, rgb, w, h, dpi_x, dpi_y,
@@ -238,94 +250,174 @@ def build_black_mask(rgb, cmyk, foreground, k_min, chroma_min, lum_max, sat_max)
     return candidate & ndi.binary_dilation(closed, structure=np.ones((3, 3), dtype=bool))
 
 
+def connected_white_background_cmyk(cmyk: np.ndarray, white_min: int, neutral_range: int):
+    """Detect edge-connected near-white using device-CMYK arithmetic, without full RGB allocation."""
+    c, m, y, k = (cmyk[:, :, i].astype(np.uint16) for i in range(4))
+    mn = np.full(c.shape, 255, dtype=np.uint8)
+    mx = np.zeros(c.shape, dtype=np.uint8)
+    for ink in (c, m, y):
+        plane = (((255 - ink) * (255 - k) + 127) // 255).astype(np.uint8)
+        np.minimum(mn, plane, out=mn)
+        np.maximum(mx, plane, out=mx)
+        del plane
+    nearwhite = (mn >= int(white_min)) & ((mx - mn) <= int(neutral_range))
+    edge = np.zeros(nearwhite.shape, dtype=bool)
+    edge[0, :] = nearwhite[0, :]
+    edge[-1, :] = nearwhite[-1, :]
+    edge[:, 0] = nearwhite[:, 0]
+    edge[:, -1] = nearwhite[:, -1]
+    background = ndi.binary_propagation(edge, mask=nearwhite)
+    return nearwhite, background
+
+
+def build_black_mask_cmyk(cmyk, foreground, k_min, chroma_min, lum_max, sat_max):
+    """Approximate neutral-black detection directly from device-CMYK, avoiding full RGB."""
+    c = cmyk[:, :, 0].astype(np.uint16)
+    m = cmyk[:, :, 1].astype(np.uint16)
+    y = cmyk[:, :, 2].astype(np.uint16)
+    k = cmyk[:, :, 3].astype(np.uint16)
+    c_on = (c > 0) & (c.astype(np.float32) * (100.0 / 255.0) >= chroma_min)
+    m_on = (m > 0) & (m.astype(np.float32) * (100.0 / 255.0) >= chroma_min)
+    y_on = (y > 0) & (y.astype(np.float32) * (100.0 / 255.0) >= chroma_min)
+    chroma_count = c_on.astype(np.uint8) + m_on.astype(np.uint8) + y_on.astype(np.uint8)
+
+    lum = np.zeros(c.shape, dtype=np.float32)
+    rgb_min = np.full(c.shape, 255, dtype=np.uint8)
+    rgb_max = np.zeros(c.shape, dtype=np.uint8)
+    for weight, ink in ((0.2126, c), (0.7152, m), (0.0722, y)):
+        plane = (((255 - ink) * (255 - k) + 127) // 255).astype(np.uint8)
+        lum += weight * plane
+        np.minimum(rgb_min, plane, out=rgb_min)
+        np.maximum(rgb_max, plane, out=rgb_max)
+        del plane
+    saturation = rgb_max.astype(np.int16) - rgb_min.astype(np.int16)
+    candidate = (
+        (k > 0)
+        & (k.astype(np.float32) * (100.0 / 255.0) >= k_min)
+        & (lum <= lum_max)
+        & (saturation <= sat_max)
+        & (chroma_count >= 2)
+        & foreground
+    )
+    del c, m, y, k, c_on, m_on, y_on, chroma_count, lum, rgb_min, rgb_max, saturation
+    closed = ndi.binary_closing(candidate, structure=np.ones((3, 3), dtype=bool))
+    result = candidate & ndi.binary_dilation(closed, structure=np.ones((3, 3), dtype=bool))
+    del candidate, closed
+    return result
+
+
 def local_recipes(rgb, cmyk, foreground, black_mask, n_segments, compactness,
                   min_channel_pct, min_share_pct, k_share_pct):
+    h, w = cmyk.shape[:2]
+    # rgb is a bounded preview generated by the file reader.
+    ph, pw = rgb.shape[:2]
+    # CMYK source pixels remain untouched; only analysis inputs are downsampled.
+    cmyk_small = np.asarray(Image.fromarray(cmyk, mode="CMYK").resize((pw, ph), Image.Resampling.BOX))
+    rgb_small = rgb
+    fg_small = np.asarray(Image.fromarray(foreground.astype(np.uint8)).resize((pw, ph), Image.Resampling.NEAREST)) > 0
+    black_small = np.asarray(Image.fromarray(black_mask.astype(np.uint8)).resize((pw, ph), Image.Resampling.NEAREST)) > 0
+
+    pixel_count = ph * pw
+    adaptive_segments = min(int(n_segments), max(100, pixel_count // 64))
+    adaptive_segments = min(adaptive_segments, max(1, pixel_count // 4))
     segments = slic(
-        rgb, n_segments=int(n_segments), compactness=float(compactness),
-        sigma=0.6, start_label=0, channel_axis=-1, convert2lab=True
-    )
+        rgb_small, n_segments=adaptive_segments, compactness=float(compactness),
+        sigma=0.5, start_label=0, channel_axis=-1, convert2lab=True
+    ).astype(np.int32, copy=False)
+
     nseg = int(segments.max()) + 1
-    cov = cmyk.astype(np.float32) * (100.0 / 255.0)
+    ids = segments.ravel()
+    vals4 = cmyk_small.reshape(-1, 4)
+    valid = fg_small.ravel() & ~black_small.ravel()
+    stable = valid & (vals4.max(axis=1) >= 5)
+    if stable.sum() < 4:
+        stable = valid
+
+    # Vectorized per-segment 80th percentile from 256-bin histograms.
+    q80 = np.zeros((nseg, 4), dtype=np.float32)
+    sid = ids[stable]
+    for ci in range(4):
+        v = vals4[stable, ci].astype(np.uint8)
+        hist = np.bincount(sid * 256 + v, minlength=nseg * 256).reshape(nseg, 256)
+        total = hist.sum(axis=1)
+        target = np.maximum(1, np.ceil(total * 0.80).astype(np.int64))
+        q80[:, ci] = np.argmax(np.cumsum(hist, axis=1) >= target[:, None], axis=1)
+
+    cmy_total = q80[:, :3].sum(axis=1)
+    shares = np.divide(q80[:, :3], cmy_total[:, None],
+                       out=np.zeros_like(q80[:, :3]), where=cmy_total[:, None] > 1e-8)
     active = np.zeros((nseg, 4), dtype=bool)
+    active[:, :3] = ((q80[:, :3] >= min_channel_pct) &
+                     (shares >= min_share_pct / 100.0))
+    k_share = q80[:, 3] / np.maximum(q80.sum(axis=1), 1e-8)
+    active[:, 3] = ((q80[:, 3] >= min_channel_pct) &
+                    (k_share >= k_share_pct / 100.0))
 
-    for sid in range(nseg):
-        region = (segments == sid) & foreground & ~black_mask
-        if int(region.sum()) < 4:
-            continue
-        vals = cov[region]
-        stable = vals[vals.max(axis=1) >= 5.0]
-        if len(stable) < 4:
-            stable = vals
-        q80 = np.percentile(stable, 80, axis=0)
-        cmy_total = float(q80[:3].sum())
-        shares = q80[:3] / cmy_total if cmy_total > 1e-8 else np.zeros(3)
-        for ci in range(3):
-            active[sid, ci] = (
-                q80[ci] >= min_channel_pct
-                and shares[ci] >= min_share_pct / 100.0
-            )
-        active[sid, 3] = (
-            q80[3] >= min_channel_pct
-            and q80[3] / max(float(q80.sum()), 1e-8) >= k_share_pct / 100.0
-        )
-    return segments, active[segments]
-
+    active_code = (active[:, 0].astype(np.uint8)
+                   | (active[:, 1].astype(np.uint8) << 1)
+                   | (active[:, 2].astype(np.uint8) << 2)
+                   | (active[:, 3].astype(np.uint8) << 3))
+    code_small = active_code[segments]
+    code_full = np.asarray(
+        Image.fromarray(code_small, mode="L").resize((w, h), Image.Resampling.NEAREST),
+        dtype=np.uint8
+    )
+    recipe_map = np.stack([(code_full & (1 << i)) != 0 for i in range(4)], axis=2)
+    return segments, recipe_map
 
 def detect_sparse_channel_dots(original, recipe_map, foreground, background,
                                black_mask, threshold_pct, max_component_px,
                                max_component_pct):
-    """
-    Detect disconnected channel components that do not belong to the local recipe.
-    They are REVIEW candidates by default. This is heuristic; it cannot infer semantics.
-    """
-    cov = original.astype(np.float32) * (100.0 / 255.0)
     h, w = original.shape[:2]
     sparse_review = {ch: np.zeros((h, w), dtype=bool) for ch in CHANNELS}
     sparse_remove = {ch: np.zeros((h, w), dtype=bool) for ch in CHANNELS}
     component_rows = []
+    auto_remove = st.session_state.get("fdm_auto_remove_sparse", False)
 
     for ci, ch in enumerate(CHANNELS):
-        # Dots at/above threshold that appear in a channel not supported by local recipe.
-        candidate = (
-            (cov[:, :, ci] >= threshold_pct)
-            & ~recipe_map[:, :, ci]
-            & foreground & ~background & ~black_mask
-        )
+        threshold_8bit = int(math.ceil(float(threshold_pct) * 255.0 / 100.0))
+        candidate = ((original[:, :, ci] >= threshold_8bit)
+                    & ~recipe_map[:, :, ci]
+                    & foreground & ~background & ~black_mask)
         labels, count = ndi.label(candidate)
-        for label_id in range(1, count + 1):
-            comp = labels == label_id
-            area = int(comp.sum())
-            vals = cov[:, :, ci][comp]
-            mean_pct = float(vals.mean()) if area else 0.0
+        if count == 0:
+            continue
+        flat = labels.ravel()
+        sizes = np.bincount(flat, minlength=count + 1)
+        sums = np.bincount(flat, weights=original[:, :, ci].ravel().astype(np.float32), minlength=count + 1)
+        means = np.divide(sums, sizes, out=np.zeros_like(sums), where=sizes > 0) * (100.0 / 255.0)
+        ids = np.arange(1, count + 1)
+        small = (sizes[1:] <= max_component_px) & (means[1:] <= max_component_pct)
+        borderline = (sizes[1:] <= max_component_px * 3) & ~small
+        review_lookup = np.zeros(count + 1, dtype=bool)
+        review_lookup[ids[small | borderline]] = True
+        remove_lookup = np.zeros(count + 1, dtype=bool)
+        if auto_remove:
+            remove_lookup[ids[small]] = True
+        sparse_review[ch] = review_lookup[labels]
+        sparse_remove[ch] = remove_lookup[labels]
 
-            # Candidate only if physically small and weak in this channel.
-            is_small = area <= max_component_px
-            is_weak = mean_pct <= max_component_pct
-            if is_small and is_weak:
-                sparse_review[ch] |= comp
-                component_rows.append((ch, label_id, area, round(mean_pct, 2), "REVIEW_SPARSE"))
-                # Optional auto-removal is disabled by default and must be explicitly enabled.
-                if st.session_state.get("fdm_auto_remove_sparse", False):
-                    sparse_remove[ch] |= comp
-            elif area <= max_component_px * 3:
-                # Borderline cluster: show for review, never auto-remove.
-                sparse_review[ch] |= comp
-                component_rows.append((ch, label_id, area, round(mean_pct, 2), "REVIEW_BORDERLINE"))
+        for lab in ids[small | borderline][:10000]:
+            status = "REVIEW_SPARSE" if small[lab - 1] else "REVIEW_BORDERLINE"
+            component_rows.append((ch, int(lab), int(sizes[lab]), round(float(means[lab]), 2), status))
+        del labels, flat, sizes, sums, means, candidate
 
     return sparse_review, sparse_remove, component_rows
 
 
 def analyze_image(src: SourceImage, cfg: dict):
-    original = src.cmyk.copy()
+    # Share the immutable source array; only the processed output is duplicated.
+    original = src.cmyk
     rgb = src.rgb
     h, w = original.shape[:2]
-    cov = original.astype(np.float32) * (100.0 / 255.0)
 
-    nearwhite, background = connected_white_background(rgb, cfg["white_min"], cfg["white_neutral"])
+    nearwhite, background = connected_white_background_cmyk(
+        original, cfg["white_min"], cfg["white_neutral"]
+    )
     foreground = ~background
 
-    black_mask = build_black_mask(
-        rgb, original, foreground,
+    black_mask = build_black_mask_cmyk(
+        original, foreground,
         cfg["black_k_min"], cfg["black_chroma_min"],
         cfg["black_lum_max"], cfg["black_sat_max"]
     )
@@ -343,36 +435,93 @@ def analyze_image(src: SourceImage, cfg: dict):
         low_raise[ch] = low & recipe_map[:, :, ci] & foreground & ~black_mask
         low_remove[ch] = low & ~low_raise[ch] & foreground & ~black_mask
 
-    # White internal regions: no upper size limit. Ambiguous regions stay REVIEW.
+    # White internal regions: label once, vote by component in row strips.
+    # This replaces one full-image dilation/scan per white component.
     white_candidate = nearwhite & ~background
     labels, nlab = ndi.label(white_candidate)
     white_fill = {ch: np.zeros((h, w), dtype=bool) for ch in CHANNELS}
     white_review = np.zeros((h, w), dtype=bool)
     white_rows = []
 
-    for cid in range(1, nlab + 1):
-        comp = labels == cid
-        area = int(comp.sum())
-        if area < 2:
-            continue
-        ring = ndi.binary_dilation(comp, iterations=cfg["white_ring_px"]) & foreground & ~comp & ~black_mask
-        if int(ring.sum()) < cfg["white_min_ring_pixels"]:
-            white_review |= comp
-            white_rows.append((cid, area, 0.0, "REVIEW_RING_TOO_SMALL", (False,) * 4))
-            continue
-        signatures = recipe_map[ring]
-        tuples = [tuple(row.tolist()) for row in signatures]
-        counts = pd.Series(tuples).value_counts()
-        signature = tuple(counts.index[0])
-        consistency = float(counts.iloc[0] / len(tuples))
-        if consistency < cfg["white_consensus"] or not any(signature):
-            white_review |= comp
-            white_rows.append((cid, area, consistency, "REVIEW_AMBIGUOUS", signature))
-            continue
+    if nlab:
+        component_sizes = np.bincount(labels.ravel(), minlength=nlab + 1)
+        ring_votes = np.zeros((nlab + 1, 16), dtype=np.int32)
+        radius = int(cfg["white_ring_px"])
+        strip_rows = max(64, min(512, 8_000_000 // max(1, w)))
+
+        for y0 in range(0, h, strip_rows):
+            y1 = min(h, y0 + strip_rows)
+            e0, e1 = max(0, y0 - radius), min(h, y1 + radius)
+            white_ext = white_candidate[e0:e1]
+            if not white_ext.any():
+                continue
+
+            dilated = ndi.binary_dilation(white_ext, iterations=radius)
+            local0, local1 = y0 - e0, y1 - e0
+            ring = (
+                dilated[local0:local1]
+                & ~white_candidate[y0:y1]
+                & foreground[y0:y1]
+                & ~black_mask[y0:y1]
+            )
+            if not ring.any():
+                continue
+
+            # The nearest white component supplies the local ring's recipe vote.
+            _, nearest = ndi.distance_transform_edt(
+                ~white_ext, return_distances=True, return_indices=True
+            )
+            ry, rx = np.nonzero(ring)
+            near_y = nearest[0, local0 + ry, rx] + e0
+            near_x = nearest[1, local0 + ry, rx]
+            component_ids = labels[near_y, near_x]
+
+            signature_code = (
+                recipe_map[y0 + ry, rx, 0].astype(np.uint8)
+                | (recipe_map[y0 + ry, rx, 1].astype(np.uint8) << 1)
+                | (recipe_map[y0 + ry, rx, 2].astype(np.uint8) << 2)
+                | (recipe_map[y0 + ry, rx, 3].astype(np.uint8) << 3)
+            )
+            vote_bins = component_ids.astype(np.int64) * 16 + signature_code.astype(np.int64)
+            ring_votes += np.bincount(
+                vote_bins, minlength=(nlab + 1) * 16
+            ).reshape(nlab + 1, 16).astype(np.int32)
+
+            del dilated, ring, nearest, ry, rx, near_y, near_x, component_ids, signature_code, vote_bins
+
+        ring_totals = ring_votes.sum(axis=1)
+        winning_codes = ring_votes.argmax(axis=1)
+        winning_counts = ring_votes[np.arange(nlab + 1), winning_codes]
+        consistency = np.divide(
+            winning_counts, ring_totals,
+            out=np.zeros(nlab + 1, dtype=np.float32),
+            where=ring_totals > 0
+        )
+        valid_fill = (
+            (component_sizes >= 2)
+            & (ring_totals >= int(cfg["white_min_ring_pixels"]))
+            & (consistency >= float(cfg["white_consensus"]))
+            & (winning_codes > 0)
+        )
+        fill_code = np.where(valid_fill, winning_codes, 0).astype(np.uint8)
+        review_component = (component_sizes >= 2) & ~valid_fill
+        white_review = review_component[labels] & white_candidate
+
         for ci, ch in enumerate(CHANNELS):
-            if signature[ci]:
-                white_fill[ch] |= comp
-        white_rows.append((cid, area, consistency, "FILL", signature))
+            white_fill[ch] = white_candidate & ((fill_code[labels] & (1 << ci)) != 0)
+
+        # Keep report size bounded; masks still cover all pixels/components.
+        for cid in np.flatnonzero(component_sizes >= 2)[:10000]:
+            code = int(winning_codes[cid]) if ring_totals[cid] else 0
+            signature = tuple(bool(code & (1 << ci)) for ci in range(4))
+            status = "FILL" if valid_fill[cid] else (
+                "REVIEW_AMBIGUOUS" if ring_totals[cid] else "REVIEW_RING_TOO_SMALL"
+            )
+            white_rows.append((
+                int(cid), int(component_sizes[cid]), float(consistency[cid]), status, signature
+            ))
+        del component_sizes, ring_votes, ring_totals, winning_codes, winning_counts
+        del consistency, valid_fill, fill_code, review_component
 
     for ch in CHANNELS:
         low_remove[ch] &= ~white_fill[ch]
@@ -397,19 +546,17 @@ def analyze_image(src: SourceImage, cfg: dict):
     black_c = np.zeros((h, w), dtype=bool)
     black_m = np.zeros((h, w), dtype=bool)
     black_rows = []
-    for lab in range(1, nblack + 1):
-        comp = black_labels == lab
-        if not comp.any():
-            continue
-        vals = cov[comp]
-        med_c, med_m = float(np.median(vals[:, 0])), float(np.median(vals[:, 1]))
-        if med_c >= med_m:
-            black_c |= comp
-            support = "C"
-        else:
-            black_m |= comp
-            support = "M"
-        black_rows.append((lab, int(comp.sum()), support, med_c, med_m))
+    if nblack:
+        flat_labels = black_labels.ravel()
+        counts = np.bincount(flat_labels, minlength=nblack + 1)
+        mean_c = np.bincount(flat_labels, weights=original[:, :, 0].ravel(), minlength=nblack + 1) / np.maximum(counts, 1)
+        mean_m = np.bincount(flat_labels, weights=original[:, :, 1].ravel(), minlength=nblack + 1) / np.maximum(counts, 1)
+        use_c = mean_c >= mean_m
+        black_c = use_c[black_labels] & black_mask
+        black_m = (~use_c[black_labels]) & black_mask
+        for lab in range(1, min(nblack, 10000) + 1):
+            black_rows.append((lab, int(counts[lab]), "C" if use_c[lab] else "M",
+                               float(mean_c[lab]), float(mean_m[lab])))
 
     processed[:, :, 0][black_mask] = 0
     processed[:, :, 1][black_mask] = 0
@@ -433,7 +580,16 @@ def analyze_image(src: SourceImage, cfg: dict):
 
 
 def make_rgb(cmyk: np.ndarray) -> Image.Image:
-    return Image.fromarray(cmyk.astype(np.uint8), mode="CMYK").convert("RGB")
+    im = Image.fromarray(cmyk.astype(np.uint8), mode="CMYK")
+    im.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
+    return im.convert("RGB")
+
+
+def resize_mask_preview(mask: np.ndarray, size) -> np.ndarray:
+    return np.asarray(
+        Image.fromarray(mask.astype(np.uint8)).resize(size, Image.Resampling.NEAREST),
+        dtype=np.uint8
+    ).astype(bool)
 
 
 def overlay_masks(rgb: np.ndarray, masks: Dict[str, np.ndarray], alpha: float = 0.72) -> Image.Image:
@@ -534,7 +690,8 @@ with st.sidebar:
     st.header("Thiết lập phân tích")
     threshold_pct = st.number_input("Ngưỡng tram tối thiểu (%)", 0.1, 20.0, 3.0, 0.1)
     st.caption("Pixel 8-bit được làm tròn lên để đạt ít nhất ngưỡng đã chọn.")
-    n_segments = st.slider("Số vùng phân tích (superpixels)", 1000, 30000, 15000, 1000)
+    n_segments = st.slider("Số vùng phân tích (superpixels)", 500, 12000, 5000, 500)
+    st.caption("Fast Engine phân vùng trên preview tối đa 1600 px; hiệu chỉnh vẫn áp dụng lên CMYK gốc.")
     compactness = st.slider("Độ bám biên vùng màu", 2.0, 20.0, 8.0, 0.5)
     min_channel_pct = st.number_input("Mức kênh tối thiểu để nhận diện (%)", 0.0, 100.0, 5.0, 0.5)
     min_share_pct = st.number_input("Tỷ trọng CMY tối thiểu (%)", 0.0, 100.0, 8.0, 1.0)
@@ -588,24 +745,27 @@ if uploaded is None:
     st.info("Tải file lên để bắt đầu. TIFF CMYK Separated 8-bit là định dạng ưu tiên.")
     st.stop()
 
-raw = uploaded.getvalue()
-if len(raw) > 500 * 1024 * 1024:
+file_size = int(getattr(uploaded, "size", 0) or 0)
+if file_size > 500 * 1024 * 1024:
     st.error("File vượt quá giới hạn 500 MB.")
     st.stop()
 
 suffix = uploaded.name.lower().rsplit(".", 1)[-1]
-upload_signature = (uploaded.name, len(raw), raw[:64], raw[-64:] if len(raw) >= 64 else raw)
+upload_signature = (uploaded.name, file_size, getattr(uploaded, "file_id", None))
 if st.session_state.get("fdm_upload_signature") != upload_signature:
     st.session_state.pop("fdm_result", None)
     st.session_state.pop("fdm_src", None)
     st.session_state.pop("fdm_cfg", None)
     st.session_state.pop("fdm_approve_export", None)
+    st.session_state.pop("fdm_tiff_export", None)
+    st.session_state.pop("fdm_zip_export", None)
     st.session_state["fdm_upload_signature"] = upload_signature
 
 pdf_page, pdf_dpi = 0, 180
 if suffix == "pdf":
     try:
         import fitz
+        raw = uploaded.getvalue()
         pdf_doc = fitz.open(stream=raw, filetype="pdf")
         c1, c2 = st.columns(2)
         with c1:
@@ -618,8 +778,11 @@ if suffix == "pdf":
 
 try:
     if suffix in ("tif", "tiff"):
-        src = read_tiff_cmyk(raw, page_index=0)
+        uploaded.seek(0)
+        src = read_tiff_cmyk(uploaded, page_index=0)
+        uploaded.seek(0)
     else:
+        raw = uploaded.getvalue()
         src = read_raster_or_pdf(uploaded.name, raw, int(pdf_page), int(pdf_dpi))
 except Exception as e:
     st.error(f"Không đọc được file: {e}")
@@ -689,29 +852,43 @@ k3.metric("Pixel tram rải rác REVIEW", f"{sparse_review_pixels:,}")
 k4.metric("Pixel tram rải rác đã xóa", f"{sparse_removed_pixels:,}")
 
 st.subheader("3. Neon Review")
-review_masks = {}
+review_masks_full = {}
 for ch in CHANNELS:
-    review_masks[ch] = (
+    review_masks_full[ch] = (
         result["low_raise"][ch]
         | result["low_remove"][ch]
         | result["white_fill"][ch]
         | result["sparse_review"][ch]
     )
     if ch == "K":
-        review_masks[ch] |= result["black_mask"]
+        review_masks_full[ch] |= result["black_mask"]
+
+preview_base = Image.fromarray(src_saved.rgb)
+preview_base.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
+preview_base_arr = np.asarray(preview_base)
+preview_size = preview_base.size
+review_masks = {
+    ch: resize_mask_preview(review_masks_full[ch], preview_size)
+    for ch in CHANNELS
+}
 
 tabs = st.tabs(["Tổng hợp", "C", "M", "Y", "K", "Trắng nội bộ", "Tram rải rác", "Màu đen"])
 with tabs[0]:
-    st.image(overlay_masks(src_saved.rgb, review_masks), caption="Neon tổng hợp C/M/Y/K", use_container_width=True)
+    st.image(overlay_masks(preview_base_arr, review_masks), caption="Neon tổng hợp C/M/Y/K", use_container_width=True)
 for idx, ch in enumerate(CHANNELS, start=1):
     with tabs[idx]:
-        st.image(overlay_masks(src_saved.rgb, {ch: review_masks[ch]}), caption=f"Kênh {ch} – vùng đề xuất xử lý", use_container_width=True)
+        st.image(overlay_masks(preview_base_arr, {ch: review_masks[ch]}), caption=f"Kênh {ch} – vùng đề xuất xử lý", use_container_width=True)
 with tabs[5]:
-    st.image(result["white_review"].astype(np.uint8) * 255, caption="Vùng trắng nội bộ chưa đủ chắc chắn – cần REVIEW", clamp=True, use_container_width=True)
+    white_review_preview = resize_mask_preview(result["white_review"], preview_size)
+    st.image(white_review_preview.astype(np.uint8) * 255, caption="Vùng trắng nội bộ chưa đủ chắc chắn – cần REVIEW", clamp=True, use_container_width=True)
     st.caption("Vùng được tự động phủ chỉ khi công thức kênh quanh vùng đạt mức đồng thuận đã đặt.")
 with tabs[6]:
+    sparse_preview_masks = {
+        ch: resize_mask_preview(result["sparse_review"][ch], preview_size)
+        for ch in CHANNELS
+    }
     st.image(
-        overlay_masks(src_saved.rgb, result["sparse_review"]),
+        overlay_masks(preview_base_arr, sparse_preview_masks),
         caption="Neon tram rải rác không thuộc công thức cục bộ",
         use_container_width=True
     )
@@ -720,13 +897,16 @@ with tabs[6]:
     else:
         st.success("Không phát hiện cụm tram rải rác theo tiêu chí hiện tại.")
 with tabs[7]:
-    st.image(result["black_mask"].astype(np.uint8) * 255, caption="Vùng đen nguồn được đề xuất tái cấu trúc", clamp=True, use_container_width=True)
+    black_preview = resize_mask_preview(result["black_mask"], preview_size)
+    st.image(black_preview.astype(np.uint8) * 255, caption="Vùng đen nguồn được đề xuất tái cấu trúc", clamp=True, use_container_width=True)
     st.write(f"K + C: {int(result['black_c'].sum()):,} px · K + M: {int(result['black_m'].sum()):,} px")
 
 st.subheader("4. So sánh ảnh gốc và ảnh sau đề xuất")
 col1, col2 = st.columns(2)
 with col1:
-    st.image(make_rgb(result["original"]), caption="Ảnh gốc", use_container_width=True)
+    original_preview = Image.fromarray(src_saved.rgb)
+    original_preview.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
+    st.image(original_preview, caption="Ảnh gốc – preview", use_container_width=True)
 with col2:
     st.image(make_rgb(result["processed"]), caption="Ảnh sau đề xuất – preview RGB", use_container_width=True)
 
@@ -736,6 +916,10 @@ if len(white_df):
 else:
     st.success("Không có cụm trắng nội bộ cần REVIEW theo bộ lọc hiện tại.")
 
+st.info(
+    "Fast Engine: phân vùng công thức màu trên ảnh thu nhỏ để giảm thời gian; các phép kiểm tra ngưỡng và chỉnh sửa CMYK vẫn chạy trên lưới pixel gốc. "
+    "Ranh giới công thức ở chi tiết rất nhỏ có thể cần REVIEW."
+)
 st.warning(
     "Đây là công cụ phân tích pixel và heuristic theo công thức màu cục bộ, chưa phải AI hiểu ngữ nghĩa đối tượng. "
     "Không tự động chứng nhận file đạt chuẩn flexo. Cần duyệt Neon Review, separations và RIP proof trước sản xuất."
@@ -752,20 +936,28 @@ else:
         key="fdm_approve_export"
     )
     if approved:
-        st.download_button(
-            "⬇️ TẢI TIFF CMYK ĐÃ XỬ LÝ",
-            data=tiff_bytes(result["processed"], src_saved.dpi_x, src_saved.dpi_y),
-            file_name="FLEXO_DOT_MASTER_V2_9_CORRECTED_CMYK.tif",
-            mime="image/tiff",
-            use_container_width=True,
-        )
-        st.download_button(
-            "⬇️ TẢI ZIP: TIFF + MASK + BÁO CÁO",
-            data=build_bundle(src_saved, result, stats_df, white_df, sparse_df),
-            file_name="FLEXO_DOT_MASTER_V2_9_REVIEW_PACKAGE.zip",
-            mime="application/zip",
-            use_container_width=True,
-        )
+        if st.button("Tạo TIFF CMYK để tải", key="fdm_make_tiff"):
+            with st.spinner("Đang tạo TIFF CMYK..."):
+                st.session_state["fdm_tiff_export"] = tiff_bytes(result["processed"], src_saved.dpi_x, src_saved.dpi_y)
+        if "fdm_tiff_export" in st.session_state:
+            st.download_button(
+                "⬇️ TẢI TIFF CMYK ĐÃ XỬ LÝ",
+                data=st.session_state["fdm_tiff_export"],
+                file_name="FLEXO_DOT_MASTER_V3_0_CORRECTED_CMYK.tif",
+                mime="image/tiff",
+                use_container_width=True,
+            )
+        if st.button("Tạo gói ZIP để tải", key="fdm_make_zip"):
+            with st.spinner("Đang tạo gói ZIP..."):
+                st.session_state["fdm_zip_export"] = build_bundle(src_saved, result, stats_df, white_df, sparse_df)
+        if "fdm_zip_export" in st.session_state:
+            st.download_button(
+                "⬇️ TẢI ZIP: TIFF + MASK + BÁO CÁO",
+                data=st.session_state["fdm_zip_export"],
+                file_name="FLEXO_DOT_MASTER_V3_0_REVIEW_PACKAGE.zip",
+                mime="application/zip",
+                use_container_width=True,
+            )
 
 c1, c2, c3 = st.columns(3)
 with c1:
@@ -779,7 +971,7 @@ with c3:
                        "FLEXO_DOT_MASTER_SPARSE_DOT_REVIEW.csv", "text/csv")
 
 st.caption(
-    "V2.9 · Upload limit 500 MB/file (máy chủ cần đủ RAM). "
+    "V3.0 FAST ENGINE · Upload limit 500 MB/file (máy chủ cần đủ RAM). "
     "3% trên TIFF 8-bit được làm tròn lên 8/255 ≈ 3,14%. "
     "Với PDF/RGB, CMYK chỉ là ước lượng để REVIEW."
 )

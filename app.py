@@ -20,7 +20,7 @@ from PIL import Image
 from scipy import ndimage as ndi
 from skimage.segmentation import slic
 
-APP_VERSION = "3.0.2.1 BACK TO TOP TEST"
+APP_VERSION = "3.0.2.2 EXPORT UI CLEANUP TEST"
 CHANNELS = ("C", "M", "Y", "K")
 NEON = {
     "C": (0, 235, 255),
@@ -1100,28 +1100,7 @@ else:
                 mime="image/tiff",
                 use_container_width=True,
             )
-        if st.button("Tạo gói ZIP để tải", key="fdm_make_zip"):
-            with st.spinner("Đang tạo gói ZIP..."):
-                st.session_state["fdm_zip_export"] = build_bundle(src_saved, result, stats_df, white_df, sparse_df)
-        if "fdm_zip_export" in st.session_state:
-            st.download_button(
-                "⬇️ TẢI ZIP: TIFF + MASK + BÁO CÁO",
-                data=st.session_state["fdm_zip_export"],
-                file_name="FLEXO_DOT_MASTER_V3_0_REVIEW_PACKAGE.zip",
-                mime="application/zip",
-                use_container_width=True,
-            )
 
-c1, c2, c3 = st.columns(3)
-with c1:
-    st.download_button("Tải báo cáo CMYK CSV", stats_df.to_csv(index=False).encode("utf-8-sig"),
-                       "FLEXO_DOT_MASTER_CHANNEL_REPORT.csv", "text/csv")
-with c2:
-    st.download_button("Tải báo cáo vùng trắng CSV", white_df.to_csv(index=False).encode("utf-8-sig"),
-                       "FLEXO_DOT_MASTER_WHITE_REVIEW.csv", "text/csv")
-with c3:
-    st.download_button("Tải báo cáo tram rải rác CSV", sparse_df.to_csv(index=False).encode("utf-8-sig"),
-                       "FLEXO_DOT_MASTER_SPARSE_DOT_REVIEW.csv", "text/csv")
 
 st.caption(
     "V3.0 FAST ENGINE · Upload limit 500 MB/file (máy chủ cần đủ RAM). "

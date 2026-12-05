@@ -14,12 +14,13 @@ from typing import Dict, Tuple
 import numpy as np
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 import tifffile
 from PIL import Image
 from scipy import ndimage as ndi
 from skimage.segmentation import slic
 
-APP_VERSION = "3.0.2 FAST ENGINE + GREEN LEAF CONTROL"
+APP_VERSION = "3.0.2.1 BACK TO TOP TEST"
 CHANNELS = ("C", "M", "Y", "K")
 NEON = {
     "C": (0, 235, 255),
@@ -43,6 +44,101 @@ st.markdown(
     </style>
     """,
     unsafe_allow_html=True,
+)
+
+
+# Floating Back-to-Top control. The script attaches to the parent Streamlit page,
+# so the button stays fixed while the user scrolls the main app. It does not rerun
+# Streamlit and does not touch session_state, uploaded files, or analysis results.
+components.html(
+    """
+    <script>
+    (() => {
+      try {
+        const doc = window.parent.document;
+        const win = window.parent;
+        const buttonId = 'fdm-back-to-top-button';
+        let button = doc.getElementById(buttonId);
+        if (!button) {
+          button = doc.createElement('button');
+          button.id = buttonId;
+          button.type = 'button';
+          button.setAttribute('aria-label', 'Trở lên đầu trang');
+          button.title = 'Trở lên đầu trang';
+          button.textContent = '↑';
+          Object.assign(button.style, {
+            position: 'fixed', right: '26px', bottom: '26px',
+            width: '48px', height: '48px', border: '0',
+            borderRadius: '50%', background: '#c43d50', color: '#fff',
+            fontSize: '27px', fontWeight: '700', lineHeight: '48px',
+            textAlign: 'center', cursor: 'pointer',
+            boxShadow: '0 3px 12px rgba(0,0,0,.24)',
+            zIndex: '2147483000', opacity: '0',
+            visibility: 'hidden', pointerEvents: 'none',
+            transition: 'opacity .2s ease, visibility .2s ease'
+          });
+          button.addEventListener('mouseenter', () => { button.style.background = '#a92f42'; });
+          button.addEventListener('mouseleave', () => { button.style.background = '#c43d50'; });
+          button.addEventListener('click', () => {
+            const selectors = [
+              '[data-testid="stAppViewContainer"]', '.stAppViewContainer',
+              'section.main', '.main', 'main'
+            ];
+            selectors.forEach(selector => {
+              doc.querySelectorAll(selector).forEach(el => {
+                try { el.scrollTo({top: 0, behavior: 'smooth'}); }
+                catch (_) { el.scrollTop = 0; }
+              });
+            });
+            try { win.scrollTo({top: 0, behavior: 'smooth'}); } catch (_) {}
+            try { doc.documentElement.scrollTo({top: 0, behavior: 'smooth'}); } catch (_) {}
+          });
+          doc.body.appendChild(button);
+        }
+
+        const scrollTargets = () => {
+          const selectors = [
+            '[data-testid="stAppViewContainer"]', '.stAppViewContainer',
+            'section.main', '.main', 'main', doc.scrollingElement, doc.documentElement
+          ];
+          const found = [];
+          selectors.forEach(item => {
+            if (typeof item === 'string') doc.querySelectorAll(item).forEach(el => { if (!found.includes(el)) found.push(el); });
+            else if (item && !found.includes(item)) found.push(item);
+          });
+          return found;
+        };
+        const updateButton = () => {
+          const targets = scrollTargets();
+          const scrollY = Math.max(0, win.scrollY || 0, doc.documentElement.scrollTop || 0,
+            ...targets.map(el => el.scrollTop || 0));
+          const visible = scrollY > 280;
+          button.style.opacity = visible ? '1' : '0';
+          button.style.visibility = visible ? 'visible' : 'hidden';
+          button.style.pointerEvents = visible ? 'auto' : 'none';
+        };
+        if (!win.__fdmBackToTopBound) {
+          win.__fdmBackToTopBound = true;
+          win.addEventListener('scroll', updateButton, true);
+          doc.addEventListener('scroll', updateButton, true);
+          win.addEventListener('resize', updateButton);
+        }
+        scrollTargets().forEach(el => {
+          if (!el.__fdmBackToTopListener) {
+            el.addEventListener('scroll', updateButton, {passive: true});
+            el.__fdmBackToTopListener = true;
+          }
+        });
+        updateButton();
+        win.setTimeout(updateButton, 250);
+      } catch (error) {
+        // Keep the Streamlit app usable if a browser blocks parent-document access.
+      }
+    })();
+    </script>
+    """,
+    height=0,
+    scrolling=False,
 )
 
 

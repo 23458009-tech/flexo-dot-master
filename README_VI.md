@@ -45,3 +45,19 @@ Các giá trị mặc định được đặt theo ảnh thiết lập người 
 - Có tab REVIEW riêng để xem vùng lá xanh.
 - Có thể tắt tùy chọn trong sidebar nếu cần giữ nguyên M.
 - Cần duyệt Neon Review và RIP proof trước sản xuất; đây là phân loại màu theo ngưỡng device-CMYK, không phải phân đoạn ngữ nghĩa AI.
+
+
+## V3.0.2.1 – Back to Top test
+- Bổ sung nút mũi tên nổi ở góc dưới bên phải.
+- Nút chỉ hiện khi cuộn trang xuống quá 280 px.
+- Nhấn nút sẽ cuộn mượt về đầu trang.
+- Không gọi st.rerun, không thay đổi session_state, không xóa ảnh upload hoặc kết quả phân tích.
+- Dùng `streamlit.components.v1.html` để gắn nút vào trang Streamlit cha.
+- Đây là bản thử giao diện; cần kiểm tra trên trình duyệt thực tế và Streamlit Cloud vì DOM/scroll container có thể khác theo phiên bản Streamlit.
+
+### Cách thử
+1. Thay `app.py` trên GitHub bằng file trong gói này.
+2. Commit và chờ Streamlit Cloud khởi động lại.
+3. Cuộn xuống dưới 280 px: nút ↑ xuất hiện ở góc dưới bên phải.
+4. Nhấn ↑: trang cuộn về đầu mà không tải lại ứng dụng.
+5. Tải một ảnh thử, cuộn xuống khu vực kết quả, nhấn ↑ rồi xác nhận ảnh và kết quả vẫn còn.

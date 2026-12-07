@@ -20,7 +20,7 @@ from PIL import Image
 from scipy import ndimage as ndi
 from skimage.segmentation import slic
 
-APP_VERSION = "3.0.2.3 WHITE/GREEN GUARD"
+APP_VERSION = "3.0.2.4 WHITE/GREEN BALANCE"
 CHANNELS = ("C", "M", "Y", "K")
 NEON = {
     "C": (0, 235, 255),
@@ -520,13 +520,20 @@ def detect_green_leaf_mask_cmyk(cmyk: np.ndarray, foreground: np.ndarray, black_
         (g >= 55)
         & (g.astype(np.uint16) * 100 >= r.astype(np.uint16) * 112)
         & (g.astype(np.uint16) * 100 >= b.astype(np.uint16) * 108)
-        & (chroma >= 38)
-        & (c >= 20)                 # >= 7.8% C
-        & (y >= 20)                 # >= 7.8% Y
+        & (chroma >= 42)
+        & (c >= 24)                 # meaningful cyan support
+        & (y >= 24)                 # meaningful yellow support
         & (m <= np.minimum(c, y))   # M must not dominate the green recipe
         & foreground
         & ~black_mask
     )
+    # Remove isolated green-like flecks on white petals; retain connected leaf tissue.
+    labels, count = ndi.label(mask)
+    if count:
+        sizes = np.bincount(labels.ravel(), minlength=count + 1)
+        keep = sizes >= 12
+        keep[0] = False
+        mask = keep[labels]
     return mask
 
 
@@ -556,11 +563,12 @@ def analyze_image(src: SourceImage, cfg: dict):
     green_leaf_mask = np.zeros((h, w), dtype=bool)
     if cfg.get("green_leaf_control", True):
         green_leaf_mask = detect_green_leaf_mask_cmyk(original, foreground, black_mask)
-        # Green foliage uses C + Y + K; M is suppressed only inside detected green pixels.
+        # Green foliage uses C + Y as the base recipe. K is preserved only
+        # when genuinely present; it is not automatically raised on every leaf pixel.
         recipe_map[green_leaf_mask, 0] = True
         recipe_map[green_leaf_mask, 1] = False
         recipe_map[green_leaf_mask, 2] = True
-        recipe_map[green_leaf_mask, 3] = True
+        recipe_map[green_leaf_mask, 3] = False
 
     threshold_sample = max(1, int(math.ceil(cfg["threshold_pct"] * 255.0 / 100.0)))
     low_raise, low_remove = {}, {}
@@ -578,6 +586,23 @@ def analyze_image(src: SourceImage, cfg: dict):
     # This replaces one full-image dilation/scan per white component.
     white_candidate = nearwhite & ~background
     labels, nlab = ndi.label(white_candidate)
+    # Protect genuinely neutral white interiors: when the component's mean total
+    # device ink is very low, do not borrow a neighboring color recipe and clear
+    # residual low-level CMYK dots inside that white component.
+    neutral_white = np.zeros((h, w), dtype=bool)
+    if nlab:
+        comp_size = np.bincount(labels.ravel(), minlength=nlab + 1)
+        total_ink = original.astype(np.uint16).sum(axis=2).astype(np.float32)
+        comp_ink_sum = np.bincount(labels.ravel(), weights=total_ink.ravel(), minlength=nlab + 1)
+        comp_ink_mean = comp_ink_sum / np.maximum(comp_size, 1)
+        comp_max = np.zeros((nlab + 1, 4), dtype=np.float32)
+        for ci in range(4):
+            sums_ci = np.bincount(labels.ravel(), weights=original[:, :, ci].ravel().astype(np.float32), minlength=nlab + 1)
+            comp_max[:, ci] = sums_ci / np.maximum(comp_size, 1)
+        neutral_ids = (comp_size >= 2) & (comp_ink_mean <= 30.0) & (comp_max[:, 3] <= 8.0)
+        neutral_ids[0] = False
+        neutral_white = neutral_ids[labels]
+        del comp_size, total_ink, comp_ink_sum, comp_ink_mean, comp_max
     white_fill = {ch: np.zeros((h, w), dtype=bool) for ch in CHANNELS}
     white_review = np.zeros((h, w), dtype=bool)
     white_rows = []
@@ -658,6 +683,9 @@ def analyze_image(src: SourceImage, cfg: dict):
             & (winning_codes > 0)
         )
         fill_code = np.where(valid_fill, winning_codes, 0).astype(np.uint8)
+        # Neutral white interiors are intentionally left unprinted.
+        valid_fill &= ~neutral_ids
+        fill_code[~valid_fill] = 0
         # Require real local support for each ink channel before filling the
         # interior. The fraction threshold avoids activating channels represented
         # only by isolated edge pixels. K is treated identically to CMY.
@@ -708,8 +736,18 @@ def analyze_image(src: SourceImage, cfg: dict):
         plane[low_raise[ch]] = threshold_sample
         plane[low_remove[ch]] = 0
         plane[white_fill[ch]] = threshold_sample
+        # Neutral white object interiors are protected from all CMYK tram.
+        plane[neutral_white] = 0
         # Only apply sparse cleanup when the user explicitly chooses auto-remove.
         plane[sparse_remove[ch]] = 0
+
+    # Keep foliage green rather than near-black: retain C+Y, suppress M,
+    # and cap K to the user-selected foliage ceiling.
+    if cfg.get("green_leaf_control", True) and green_leaf_mask.any():
+        k_cap = int(round(float(cfg["green_k_cap_pct"]) * 255.0 / 100.0))
+        processed[:, :, 3][green_leaf_mask] = np.minimum(
+            processed[:, :, 3][green_leaf_mask], k_cap
+        ).astype(np.uint8)
 
     # Black rebuild: K=100% + exactly one of C or M; Y=0.
     black_labels, nblack = ndi.label(black_mask)
@@ -891,9 +929,14 @@ with st.sidebar:
     st.divider()
     st.subheader("GREEN LEAF COLOR CONTROL")
     green_leaf_control = st.checkbox(
-        "Ưu tiên lá xanh theo C + Y + K, loại M gây tối",
+        "Ưu tiên lá xanh theo C + Y, hạn chế M và K",
         value=True,
-        help="Chỉ tác động lên vùng được nhận diện là xanh lá; không áp dụng cho hoa, quả hoặc nền."
+        help="C+Y là công thức nền; không tự nâng K. K chỉ được giữ trong giới hạn để lá không bị đen."
+    )
+    green_k_cap_pct = st.slider(
+        "Giới hạn K tối đa trên vùng lá xanh (%)",
+        min_value=0, max_value=60, value=22, step=1,
+        help="K được giới hạn sau xử lý để giữ sắc xanh. Có thể tăng nhẹ nếu lá cần đậm hơn."
     )
 
     st.divider()
@@ -994,6 +1037,7 @@ cfg = {
     "black_sat_max": black_sat_max,
     "black_support_pct": black_support_pct,
     "green_leaf_control": green_leaf_control,
+    "green_k_cap_pct": green_k_cap_pct,
     "sparse_max_component_px": int(sparse_max_component_px),
     "sparse_max_component_pct": sparse_max_component_pct,
 }

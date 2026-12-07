@@ -1,36 +1,42 @@
-# FLEXO TIFF COMPARE CHECKER 1.0.0
+# FLEXO DOT MASTER V3.0.2.4 – WHITE/GREEN BALANCE
 
-## Mục đích
-Ứng dụng Streamlit để kiểm tra và đối chiếu hai file TIFF CMYK 8-bit:
-- GOC: ảnh gốc.
-- CS: ảnh đã chỉnh sửa.
+## Hai sửa đổi chính
 
-## Chức năng
-- Đọc thông tin TIFF: kích thước, DPI, chế độ màu, kiểu nén.
-- Xem trước ảnh.
-- Thống kê riêng C, M, Y, K: trung bình, độ lệch chuẩn, min/max, tỷ lệ pixel theo ngưỡng.
-- Căn kích thước hai ảnh để so sánh.
-- Tính chênh lệch trung bình, MAE, RMSE, tương quan và tỷ lệ pixel sai khác.
-- Vẽ histogram và bản đồ sai khác theo từng kênh.
-- Xuất báo cáo CSV.
+### 1. Bảo vệ vùng trắng trung tính
+- Phân tích các thành phần trắng nội bộ theo lượng mực CMYK trung bình.
+- Thành phần có tổng mực trung bình rất thấp và K gần 0 được xem là trắng trung tính.
+- Không lấy công thức màu vòng ngoài để phủ lên vùng này.
+- Xóa tram CMYK tồn dư trong vùng trắng trung tính đã nhận diện.
+- Vùng trắng ngà/vàng có lượng mực cao hơn ngưỡng bảo vệ sẽ không bị ép thành trắng; tiếp tục theo quy trình REVIEW.
 
-## Cài đặt trên Windows
+### 2. Cân bằng lá xanh đậm
+- C+Y là công thức nền cho lá xanh.
+- Không tự nâng K lên ngưỡng 3% trên toàn bộ vùng lá.
+- Loại M trong vùng lá đã nhận diện.
+- Thêm thanh điều chỉnh giới hạn K tối đa; mặc định 22%.
+- Loại các cụm xanh giả nhỏ hơn 12 pixel để hạn chế đốm xanh rơi trên cánh hoa.
 
-Mở CMD tại thư mục chứa app.py:
+## Kế thừa từ V3.0.2.3
+- Giữ giao diện và quy trình V3.0.2.2.
+- Giữ kiểm tra hỗ trợ mực thực tế trước khi phủ vùng trắng.
+- Giữ Neon Review, sparse-dot review và xuất TIFF CMYK.
+- Không thay đổi file gốc.
 
-```bat
-py -m venv .venv
-.venv\Scripts\activate
-py -m pip install --upgrade pip
-pip install -r requirements.txt
-streamlit run app.py
-```
+## Cách kiểm tra
+1. Cài app.py mới lên repository.
+2. Chạy lại đúng file nguồn đã dùng để tạo TIFF (24).
+3. Kiểm tra riêng mask vùng trắng trung tính, mask lá xanh và các kênh C/M/Y/K.
+4. Xem proof trên RIP trước khi in.
 
-Mở địa chỉ local mà Streamlit hiển thị trên trình duyệt.
+Lưu ý: ngưỡng bảo vệ trắng trung tính được thiết kế thận trọng. Trên ảnh có vùng trắng ngà cần giữ sắc vàng rất nhẹ, kiểm tra mask trắng trước khi duyệt xuất.
 
-## Lưu ý kỹ thuật
-- Chỉ nhận TIFF CMYK 8-bit, 4 kênh.
-- Khi hai ảnh khác kích thước, chương trình nội suy từng kênh CMYK để căn kích thước trước khi so sánh. Chọn ảnh gốc làm chuẩn thường phù hợp khi muốn so sánh bản chỉnh sửa với nguồn.
-- Nội suy và khác biệt DPI có thể ảnh hưởng giá trị pixel. Vì vậy MAE/RMSE là chỉ số so sánh ảnh đã căn kích thước, không phải phép đo tram hoặc phép đo màu chuẩn.
-- Preview RGB do Pillow chuyển đổi phục vụ quan sát nhanh; chưa áp dụng ICC profile / proof setup.
-- Không dùng công cụ này để xác nhận trực tiếp chất lượng bản in, dot gain, TVI, trapping, moiré hoặc chuẩn G7/ISO. Muốn kiểm tra các mục đó cần dữ liệu RIP, profile, thông số máy in và thước đo phù hợp.
+
+## V3.0.2.5 – Single Image Quality Audit
+- Bổ sung kiểm tra chất lượng trên chính ảnh CMYK sau xử lý.
+- Không yêu cầu tải file thứ hai; không so sánh GOC với CS.
+- Thống kê C/M/Y/K, TAC trung bình/P95/tối đa, pixel vượt ngưỡng TAC.
+- Sàng lọc vùng gần trắng còn mực, vùng xanh neon nghi vấn, pixel K cao.
+- Hiển thị pixel tram rải rác và vùng trắng cần REVIEW.
+- Có bản đồ vùng nghi vấn và xuất báo cáo CSV.
+
+Lưu ý: nhận diện gần trắng/xanh neon dựa trên heuristic từ preview RGB, cần người vận hành duyệt. TAC 300% là ngưỡng mặc định để sàng lọc, không phải tiêu chuẩn chung; cần điều chỉnh theo điều kiện in thực tế.

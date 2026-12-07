@@ -20,7 +20,7 @@ from PIL import Image
 from scipy import ndimage as ndi
 from skimage.segmentation import slic
 
-APP_VERSION = "3.0.2.2 EXPORT UI CLEANUP TEST"
+APP_VERSION = "3.0.2.3 WHITE/GREEN GUARD"
 CHANNELS = ("C", "M", "Y", "K")
 NEON = {
     "C": (0, 235, 255),
@@ -512,11 +512,18 @@ def detect_green_leaf_mask_cmyk(cmyk: np.ndarray, foreground: np.ndarray, black_
     b = (((255 - y) * (255 - k) + 127) // 255).astype(np.uint8)
     rgb_min = np.minimum(np.minimum(r, g), b)
     rgb_max = np.maximum(np.maximum(r, g), b)
+    # Conservative foliage gate: a green-looking RGB pixel alone is not enough.
+    # Require meaningful device-C and Y ink, limited M, and exclude near-neutral
+    # pale pixels so white/ivory petals are not reclassified as foliage.
+    chroma = rgb_max.astype(np.int16) - rgb_min.astype(np.int16)
     mask = (
-        (g >= 45)
-        & (g.astype(np.uint16) * 100 >= r.astype(np.uint16) * 108)
-        & (g.astype(np.uint16) * 100 >= b.astype(np.uint16) * 105)
-        & ((rgb_max.astype(np.int16) - rgb_min.astype(np.int16)) >= 25)
+        (g >= 55)
+        & (g.astype(np.uint16) * 100 >= r.astype(np.uint16) * 112)
+        & (g.astype(np.uint16) * 100 >= b.astype(np.uint16) * 108)
+        & (chroma >= 38)
+        & (c >= 20)                 # >= 7.8% C
+        & (y >= 20)                 # >= 7.8% Y
+        & (m <= np.minimum(c, y))   # M must not dominate the green recipe
         & foreground
         & ~black_mask
     )
@@ -578,6 +585,7 @@ def analyze_image(src: SourceImage, cfg: dict):
     if nlab:
         component_sizes = np.bincount(labels.ravel(), minlength=nlab + 1)
         ring_votes = np.zeros((nlab + 1, 16), dtype=np.int32)
+        ring_ink_votes = np.zeros((nlab + 1, 4), dtype=np.int32)
         radius = int(cfg["white_ring_px"])
         strip_rows = max(64, min(512, 8_000_000 // max(1, w)))
 
@@ -595,6 +603,7 @@ def analyze_image(src: SourceImage, cfg: dict):
                 & ~white_candidate[y0:y1]
                 & foreground[y0:y1]
                 & ~black_mask[y0:y1]
+                & ~green_leaf_mask[y0:y1]
             )
             if not ring.any():
                 continue
@@ -619,6 +628,19 @@ def analyze_image(src: SourceImage, cfg: dict):
                 vote_bins, minlength=(nlab + 1) * 16
             ).reshape(nlab + 1, 16).astype(np.int32)
 
+            # A recipe bit is eligible for white fill only when the corresponding
+            # physical ink is actually present in enough neighboring source pixels.
+            # This prevents a segmentation vote alone from inventing cyan/magenta
+            # on neutral white/ivory flower areas.
+            donor_values = original[y0 + ry, rx, :]
+            ink_present = donor_values >= threshold_sample
+            for ci in range(4):
+                ring_ink_votes[:, ci] += np.bincount(
+                    component_ids[ink_present[:, ci]],
+                    minlength=nlab + 1
+                ).astype(np.int32)
+
+            del donor_values, ink_present
             del dilated, ring, nearest, ry, rx, near_y, near_x, component_ids, signature_code, vote_bins
 
         ring_totals = ring_votes.sum(axis=1)
@@ -636,6 +658,19 @@ def analyze_image(src: SourceImage, cfg: dict):
             & (winning_codes > 0)
         )
         fill_code = np.where(valid_fill, winning_codes, 0).astype(np.uint8)
+        # Require real local support for each ink channel before filling the
+        # interior. The fraction threshold avoids activating channels represented
+        # only by isolated edge pixels. K is treated identically to CMY.
+        min_ink_support = max(2, int(cfg["white_min_ring_pixels"] * 0.10))
+        for ci in range(4):
+            bit = (fill_code & (1 << ci)) != 0
+            supported = ring_ink_votes[:, ci] >= min_ink_support
+            fill_code[bit & ~supported] &= np.uint8(~(1 << ci) & 0xFF)
+        # If no physically supported ink remains, leave the component untouched
+        # and send it to REVIEW rather than generating a false color.
+        fill_has_recipe = fill_code > 0
+        valid_fill &= fill_has_recipe
+        fill_code[~valid_fill] = 0
         review_component = (component_sizes >= 2) & ~valid_fill
         white_review = review_component[labels] & white_candidate
 
@@ -1034,7 +1069,7 @@ with tabs[5]:
 with tabs[6]:
     white_review_preview = resize_mask_preview(result["white_review"], preview_size)
     st.image(white_review_preview.astype(np.uint8) * 255, caption="Vùng trắng nội bộ chưa đủ chắc chắn – cần REVIEW", clamp=True, use_container_width=True)
-    st.caption("Vùng được tự động phủ chỉ khi công thức kênh quanh vùng đạt mức đồng thuận đã đặt.")
+    st.caption("Chỉ phủ khi công thức lân cận đồng thuận và từng kênh có đủ pixel mực thực tế hỗ trợ; vùng thiếu bằng chứng được giữ nguyên để REVIEW.")
 with tabs[7]:
     sparse_preview_masks = {
         ch: resize_mask_preview(result["sparse_review"][ch], preview_size)

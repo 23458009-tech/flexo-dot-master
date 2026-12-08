@@ -502,7 +502,7 @@ def detect_sparse_channel_dots(original, recipe_map, foreground, background,
 
 
 def detect_green_leaf_mask_cmyk(cmyk: np.ndarray, foreground: np.ndarray, black_mask: np.ndarray) -> np.ndarray:
-    """Detect green foliage from device-CMYK-derived RGB, without converting the full image to RGB."""
+    """Flower Center Guard: detect foliage but protect compact green-looking flower centers surrounded by warm pollen rings."""
     c = cmyk[:, :, 0].astype(np.uint16)
     m = cmyk[:, :, 1].astype(np.uint16)
     y = cmyk[:, :, 2].astype(np.uint16)
@@ -512,7 +512,8 @@ def detect_green_leaf_mask_cmyk(cmyk: np.ndarray, foreground: np.ndarray, black_
     b = (((255 - y) * (255 - k) + 127) // 255).astype(np.uint8)
     rgb_min = np.minimum(np.minimum(r, g), b)
     rgb_max = np.maximum(np.maximum(r, g), b)
-    mask = (
+
+    candidate = (
         (g >= 45)
         & (g.astype(np.uint16) * 100 >= r.astype(np.uint16) * 108)
         & (g.astype(np.uint16) * 100 >= b.astype(np.uint16) * 105)
@@ -520,7 +521,49 @@ def detect_green_leaf_mask_cmyk(cmyk: np.ndarray, foreground: np.ndarray, black_
         & foreground
         & ~black_mask
     )
-    return mask
+
+    # Green-looking islands inside sunflower disks can be misclassified as leaves.
+    # Protect compact components surrounded by warm brown/orange pollen pixels.
+    labels, count = ndi.label(candidate)
+    if count:
+        sizes = np.bincount(labels.ravel(), minlength=count + 1)
+        h, w = candidate.shape
+        max_center_area = max(64, int(h * w * 0.012))
+        protect = np.zeros(count + 1, dtype=bool)
+
+        component_slices = ndi.find_objects(labels, max_label=count)
+        for lab, component_slice in enumerate(component_slices, start=1):
+            area = int(sizes[lab])
+            if component_slice is None or area < 12 or area > max_center_area:
+                continue
+            ys, xs = component_slice
+            y0, y1 = int(ys.start), int(ys.stop)
+            x0, x1 = int(xs.start), int(xs.stop)
+            box_area = max(1, (y1-y0) * (x1-x0))
+            aspect = max((y1-y0) / max(1, x1-x0), (x1-x0) / max(1, y1-y0))
+            if aspect > 2.8 or area / box_area < 0.10:
+                continue
+
+            ry0, rx0 = max(0, y0-10), max(0, x0-10)
+            ry1, rx1 = min(h, y1+10), min(w, x1+10)
+            local_labels = labels[ry0:ry1, rx0:rx1]
+            local = local_labels == lab
+            ring = ndi.binary_dilation(local, iterations=7) & ~local
+            rr = r[ry0:ry1, rx0:rx1]
+            rg = g[ry0:ry1, rx0:rx1]
+            rb = b[ry0:ry1, rx0:rx1]
+            warm = (
+                (rr.astype(np.uint16) * 100 >= rg.astype(np.uint16) * 108)
+                & (rr.astype(np.uint16) * 100 >= rb.astype(np.uint16) * 120)
+                & (rr >= 35)
+                & ring
+            )
+            ring_count = int(ring.sum())
+            if ring_count >= 20 and float(warm.sum()) / ring_count >= 0.28:
+                protect[lab] = True
+
+        candidate[protect[labels]] = False
+    return candidate
 
 
 def analyze_image(src: SourceImage, cfg: dict):

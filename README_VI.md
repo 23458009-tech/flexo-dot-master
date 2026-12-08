@@ -16,3 +16,12 @@ Giữ lại chức năng tạo TIFF CMYK và tải TIFF CMYK đã xử lý. Gi�
 5. Xác nhận 4 nút không còn, 2 chức năng TIFF vẫn hoạt động.
 
 Kiểm tra ở môi trường tạo gói: Python compile PASS; kiểm tra nhãn giao diện PASS. Chưa chạy trực tiếp trên Streamlit Cloud của bạn.
+
+
+## V3.0.2.3 – Flower Center Guard
+- Cải thiện nhận diện lá xanh để không áp công thức C+Y lên nhụy hoa.
+- Phát hiện cụm xanh nhỏ/gọn được bao quanh bởi vòng màu nâu/cam và loại khỏi `green_leaf_mask`.
+- Vùng được bảo vệ không bị áp quy tắc lá xanh trong bước dựng `recipe_map` và loại M.
+- Bổ sung `requirements.txt` đầy đủ cho triển khai Streamlit Cloud.
+
+Lưu ý: bộ bảo vệ dựa trên hình thái cụm màu và màu vòng lân cận; cần kiểm tra kết quả trên ảnh thực tế trước khi sản xuất.

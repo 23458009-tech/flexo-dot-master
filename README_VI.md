@@ -49,3 +49,17 @@ Lưu ý: nhận diện gần trắng/xanh neon dựa trên heuristic từ previe
 - QA bổ sung chỉ số `Pixel lá xanh còn M > 0`; nếu khác 0 sẽ cảnh báo lỗi công thức.
 
 Quy tắc: trên vùng `green_leaf_mask`, công thức lá xanh là C+Y, M=0. Đây là khóa cứng cho các pixel được nhận diện là lá xanh; vùng lá bị bỏ sót bởi bộ nhận diện vẫn cần kiểm tra mask và hiệu chỉnh ngưỡng nhận diện.
+
+
+## V3.0.2.6 – Dependency Fix (Streamlit Cloud)
+- Bổ sung `requirements.txt` đầy đủ cho các thư viện được `app.py` import.
+- Khắc phục lỗi khởi động `ModuleNotFoundError: No module named 'tifffile'`.
+- Bao gồm Streamlit, NumPy, Pandas, tifffile, Pillow, SciPy và scikit-image.
+
+### Cập nhật trên GitHub
+1. Tải `requirements.txt` trong gói ZIP này lên thư mục gốc repository (cùng cấp với `app.py`).
+2. Kiểm tra tên file chính xác là `requirements.txt`, không phải `requirements.txt.txt`.
+3. Commit và Push.
+4. Trên Streamlit Cloud chọn Reboot app nếu chưa tự khởi động lại.
+
+Nếu repository đã có `requirements.txt`, hãy hợp nhất các dòng dependency trên vào file hiện tại, không xóa các thư viện khác mà app đang dùng.

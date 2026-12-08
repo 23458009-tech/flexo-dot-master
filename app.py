@@ -20,7 +20,7 @@ from PIL import Image
 from scipy import ndimage as ndi
 from skimage.segmentation import slic
 
-APP_VERSION = "3.0.2.5 SINGLE IMAGE QA"
+APP_VERSION = "3.0.2.6 C+Y NO MAGENTA"
 CHANNELS = ("C", "M", "Y", "K")
 NEON = {
     "C": (0, 235, 255),
@@ -773,6 +773,17 @@ def analyze_image(src: SourceImage, cfg: dict):
     processed[:, :, 0][black_c] = int(round(cfg["black_support_pct"] * 255 / 100))
     processed[:, :, 1][black_m] = int(round(cfg["black_support_pct"] * 255 / 100))
 
+    # HARD RECIPE GUARANTEE: green foliage is C+Y, with NO M.
+    # Apply after black rebuild because black support can otherwise re-introduce M
+    # on pixels where the black mask overlaps the detected foliage mask.
+    if cfg.get("green_leaf_control", True) and green_leaf_mask.any():
+        processed[:, :, 1][green_leaf_mask] = 0
+        # Keep the selected K ceiling consistent even if black rebuild touched a leaf pixel.
+        k_cap = int(round(float(cfg["green_k_cap_pct"]) * 255.0 / 100.0))
+        processed[:, :, 3][green_leaf_mask] = np.minimum(
+            processed[:, :, 3][green_leaf_mask], k_cap
+        ).astype(np.uint8)
+
     return {
         "original": original, "processed": processed, "rgb": rgb,
         "background": background, "foreground": foreground,
@@ -873,6 +884,7 @@ def quality_audit_single_image(cmyk: np.ndarray, result: dict, tac_limit_pct: fl
         "Pixel tram rải rác REVIEW": sum(int(result["sparse_review"][ch].sum()) for ch in CHANNELS),
         "Pixel trắng cần REVIEW": int(result["white_review"].sum()),
         "Pixel lá xanh nhận diện": int(result["green_leaf_mask"].sum()),
+        "Pixel lá xanh còn M > 0": int(((result["processed"][:, :, 1] > 0) & result["green_leaf_mask"]).sum()),
     }
 
     findings = []
@@ -884,6 +896,8 @@ def quality_audit_single_image(cmyk: np.ndarray, result: dict, tac_limit_pct: fl
         findings.append(("warning", f"Phát hiện {neon_pct:.2f}% vùng có biểu hiện xanh neon trên preview; cần kiểm tra bằng mắt."))
     if k_heavy_pct > 0.25:
         findings.append(("warning", f"Có {k_heavy_pct:.2f}% pixel K ≥90%; kiểm tra vùng tối và nguy cơ bết mực."))
+    if metrics["Pixel lá xanh còn M > 0"] > 0:
+        findings.append(("warning", f"LỖI CÔNG THỨC: còn {metrics['Pixel lá xanh còn M > 0']} pixel lá xanh có M > 0."))
     if metrics["Pixel tram rải rác REVIEW"]:
         findings.append(("review", f"Còn {metrics['Pixel tram rải rác REVIEW']:,} pixel-kênh tram rải rác chờ REVIEW."))
     if metrics["Pixel trắng cần REVIEW"]:

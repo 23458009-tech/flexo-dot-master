@@ -40,3 +40,12 @@ Lưu ý: ngưỡng bảo vệ trắng trung tính được thiết kế thận t
 - Có bản đồ vùng nghi vấn và xuất báo cáo CSV.
 
 Lưu ý: nhận diện gần trắng/xanh neon dựa trên heuristic từ preview RGB, cần người vận hành duyệt. TAC 300% là ngưỡng mặc định để sàng lọc, không phải tiêu chuẩn chung; cần điều chỉnh theo điều kiện in thực tế.
+
+
+## V3.0.2.6 – C+Y NO MAGENTA (hotfix)
+- Khóa M=0 trên toàn bộ vùng lá xanh đã được nhận diện.
+- Thực hiện khóa M sau bước Black Rebuild để không bị công thức đen cộng M trở lại.
+- Giữ giới hạn K của vùng lá theo slider hiện tại.
+- QA bổ sung chỉ số `Pixel lá xanh còn M > 0`; nếu khác 0 sẽ cảnh báo lỗi công thức.
+
+Quy tắc: trên vùng `green_leaf_mask`, công thức lá xanh là C+Y, M=0. Đây là khóa cứng cho các pixel được nhận diện là lá xanh; vùng lá bị bỏ sót bởi bộ nhận diện vẫn cần kiểm tra mask và hiệu chỉnh ngưỡng nhận diện.

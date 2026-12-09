@@ -601,12 +601,17 @@ def analyze_image(src: SourceImage, cfg: dict):
     threshold_sample = max(1, int(math.ceil(cfg["threshold_pct"] * 255.0 / 100.0)))
     low_raise, low_remove = {}, {}
     for ci, ch in enumerate(CHANNELS):
-        low = (original[:, :, ci] > 0) & (original[:, :, ci] < threshold_sample)
-        low_raise[ch] = low & recipe_map[:, :, ci] & foreground & ~black_mask
-        low_remove[ch] = low & ~low_raise[ch] & foreground & ~black_mask
+        # Raise all values below the floor only where this channel belongs to
+        # the approved object recipe. This includes zero-valued recipe pixels.
+        below_floor = original[:, :, ci] < threshold_sample
+        eligible = recipe_map[:, :, ci] & foreground & ~background & ~black_mask
+        low_raise[ch] = below_floor & eligible
+
+        # Do not erase off-recipe channel data as a side effect of tram raising.
+        low_remove[ch] = np.zeros((h, w), dtype=bool)
 
     if cfg.get("green_leaf_control", True):
-        # Remove M even when it is above the general 3% threshold, but only on green foliage.
+        # Explicit foliage exception: green leaves use C+Y, with M=0.
         low_remove["M"] |= green_leaf_mask
         low_raise["M"] &= ~green_leaf_mask
 
@@ -911,8 +916,8 @@ with st.sidebar:
     sparse_max_component_pct = st.number_input("Tram trung bình tối đa để xem là lẻ tẻ (%)", 0.0, 100.0, 15.0, 0.5)
     sparse_mode = st.radio(
         "Cách xử lý tram rải rác",
-        ["Chỉ đánh dấu REVIEW", "Tự động xóa cụm nhỏ (cần kiểm tra kỹ)"],
-        index=1
+        ["Chỉ đánh dấu REVIEW", "Tự động xóa cụm nhỏ (chỉ bật khi có chỉ định)"],
+        index=0
     )
     st.session_state["fdm_auto_remove_sparse"] = (sparse_mode != "Chỉ đánh dấu REVIEW")
 

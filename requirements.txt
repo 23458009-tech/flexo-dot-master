@@ -1,8 +1,5 @@
-streamlit>=1.32,<2
-numpy>=1.26,<3
-pandas>=2.1,<3
+streamlit>=1.35
 tifffile>=2024.2.12
-Pillow>=10.2
-scipy>=1.12
-scikit-image>=0.22
-PyMuPDF>=1.23
+numpy>=1.26
+pandas>=2.0
+Pillow>=10.0

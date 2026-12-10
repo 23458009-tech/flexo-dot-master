@@ -1,4 +1,4 @@
-# FLEXO DOT MASTER V2.9 - CMYK Pixel Inspection + Adaptive Dot Cleanup
+# FLEXO DOT MASTER V3.0.2.7 - CMYK TIFF Processing Engine
 # Review-first Streamlit application.
 # TIFF CMYK separated is required for production-oriented CMYK channel analysis.
 # RGB/JPG/PNG and rendered PDF are preview-only; their CMYK values are estimates.
@@ -20,7 +20,7 @@ from PIL import Image
 from scipy import ndimage as ndi
 from skimage.segmentation import slic
 
-APP_VERSION = "3.0.2.2 EXPORT UI CLEANUP TEST"
+APP_VERSION = "3.0.2.7 PROCESS ENGINE – REVIEW FIRST"
 CHANNELS = ("C", "M", "Y", "K")
 NEON = {
     "C": (0, 235, 255),
@@ -502,7 +502,7 @@ def detect_sparse_channel_dots(original, recipe_map, foreground, background,
 
 
 def detect_green_leaf_mask_cmyk(cmyk: np.ndarray, foreground: np.ndarray, black_mask: np.ndarray) -> np.ndarray:
-    """Flower Center Guard: detect foliage but protect compact green-looking flower centers surrounded by warm pollen rings."""
+    """Detect green foliage from device-CMYK-derived RGB, without converting the full image to RGB."""
     c = cmyk[:, :, 0].astype(np.uint16)
     m = cmyk[:, :, 1].astype(np.uint16)
     y = cmyk[:, :, 2].astype(np.uint16)
@@ -512,58 +512,29 @@ def detect_green_leaf_mask_cmyk(cmyk: np.ndarray, foreground: np.ndarray, black_
     b = (((255 - y) * (255 - k) + 127) // 255).astype(np.uint8)
     rgb_min = np.minimum(np.minimum(r, g), b)
     rgb_max = np.maximum(np.maximum(r, g), b)
-
-    candidate = (
-        (g >= 45)
-        & (g.astype(np.uint16) * 100 >= r.astype(np.uint16) * 108)
-        & (g.astype(np.uint16) * 100 >= b.astype(np.uint16) * 105)
-        & ((rgb_max.astype(np.int16) - rgb_min.astype(np.int16)) >= 25)
+    # Conservative foliage gate: a green-looking RGB pixel alone is not enough.
+    # Require meaningful device-C and Y ink, limited M, and exclude near-neutral
+    # pale pixels so white/ivory petals are not reclassified as foliage.
+    chroma = rgb_max.astype(np.int16) - rgb_min.astype(np.int16)
+    mask = (
+        (g >= 55)
+        & (g.astype(np.uint16) * 100 >= r.astype(np.uint16) * 112)
+        & (g.astype(np.uint16) * 100 >= b.astype(np.uint16) * 108)
+        & (chroma >= 42)
+        & (c >= 24)                 # meaningful cyan support
+        & (y >= 24)                 # meaningful yellow support
+        & (m <= np.minimum(c, y))   # M must not dominate the green recipe
         & foreground
         & ~black_mask
     )
-
-    # Green-looking islands inside sunflower disks can be misclassified as leaves.
-    # Protect compact components surrounded by warm brown/orange pollen pixels.
-    labels, count = ndi.label(candidate)
+    # Remove isolated green-like flecks on white petals; retain connected leaf tissue.
+    labels, count = ndi.label(mask)
     if count:
         sizes = np.bincount(labels.ravel(), minlength=count + 1)
-        h, w = candidate.shape
-        max_center_area = max(64, int(h * w * 0.012))
-        protect = np.zeros(count + 1, dtype=bool)
-
-        component_slices = ndi.find_objects(labels, max_label=count)
-        for lab, component_slice in enumerate(component_slices, start=1):
-            area = int(sizes[lab])
-            if component_slice is None or area < 12 or area > max_center_area:
-                continue
-            ys, xs = component_slice
-            y0, y1 = int(ys.start), int(ys.stop)
-            x0, x1 = int(xs.start), int(xs.stop)
-            box_area = max(1, (y1-y0) * (x1-x0))
-            aspect = max((y1-y0) / max(1, x1-x0), (x1-x0) / max(1, y1-y0))
-            if aspect > 2.8 or area / box_area < 0.10:
-                continue
-
-            ry0, rx0 = max(0, y0-10), max(0, x0-10)
-            ry1, rx1 = min(h, y1+10), min(w, x1+10)
-            local_labels = labels[ry0:ry1, rx0:rx1]
-            local = local_labels == lab
-            ring = ndi.binary_dilation(local, iterations=7) & ~local
-            rr = r[ry0:ry1, rx0:rx1]
-            rg = g[ry0:ry1, rx0:rx1]
-            rb = b[ry0:ry1, rx0:rx1]
-            warm = (
-                (rr.astype(np.uint16) * 100 >= rg.astype(np.uint16) * 108)
-                & (rr.astype(np.uint16) * 100 >= rb.astype(np.uint16) * 120)
-                & (rr >= 35)
-                & ring
-            )
-            ring_count = int(ring.sum())
-            if ring_count >= 20 and float(warm.sum()) / ring_count >= 0.28:
-                protect[lab] = True
-
-        candidate[protect[labels]] = False
-    return candidate
+        keep = sizes >= 12
+        keep[0] = False
+        mask = keep[labels]
+    return mask
 
 
 def analyze_image(src: SourceImage, cfg: dict):
@@ -592,26 +563,22 @@ def analyze_image(src: SourceImage, cfg: dict):
     green_leaf_mask = np.zeros((h, w), dtype=bool)
     if cfg.get("green_leaf_control", True):
         green_leaf_mask = detect_green_leaf_mask_cmyk(original, foreground, black_mask)
-        # Green foliage uses C + Y + K; M is suppressed only inside detected green pixels.
+        # Green foliage uses C + Y as the base recipe. K is preserved only
+        # when genuinely present; it is not automatically raised on every leaf pixel.
         recipe_map[green_leaf_mask, 0] = True
         recipe_map[green_leaf_mask, 1] = False
         recipe_map[green_leaf_mask, 2] = True
-        recipe_map[green_leaf_mask, 3] = True
+        recipe_map[green_leaf_mask, 3] = False
 
     threshold_sample = max(1, int(math.ceil(cfg["threshold_pct"] * 255.0 / 100.0)))
     low_raise, low_remove = {}, {}
     for ci, ch in enumerate(CHANNELS):
-        # Raise all values below the floor only where this channel belongs to
-        # the approved object recipe. This includes zero-valued recipe pixels.
-        below_floor = original[:, :, ci] < threshold_sample
-        eligible = recipe_map[:, :, ci] & foreground & ~background & ~black_mask
-        low_raise[ch] = below_floor & eligible
-
-        # Do not erase off-recipe channel data as a side effect of tram raising.
-        low_remove[ch] = np.zeros((h, w), dtype=bool)
+        low = (original[:, :, ci] > 0) & (original[:, :, ci] < threshold_sample)
+        low_raise[ch] = low & recipe_map[:, :, ci] & foreground & ~black_mask
+        low_remove[ch] = low & ~low_raise[ch] & foreground & ~black_mask
 
     if cfg.get("green_leaf_control", True):
-        # Explicit foliage exception: green leaves use C+Y, with M=0.
+        # Remove M even when it is above the general 3% threshold, but only on green foliage.
         low_remove["M"] |= green_leaf_mask
         low_raise["M"] &= ~green_leaf_mask
 
@@ -619,6 +586,23 @@ def analyze_image(src: SourceImage, cfg: dict):
     # This replaces one full-image dilation/scan per white component.
     white_candidate = nearwhite & ~background
     labels, nlab = ndi.label(white_candidate)
+    # Protect genuinely neutral white interiors: when the component's mean total
+    # device ink is very low, do not borrow a neighboring color recipe and clear
+    # residual low-level CMYK dots inside that white component.
+    neutral_white = np.zeros((h, w), dtype=bool)
+    if nlab:
+        comp_size = np.bincount(labels.ravel(), minlength=nlab + 1)
+        total_ink = original.astype(np.uint16).sum(axis=2).astype(np.float32)
+        comp_ink_sum = np.bincount(labels.ravel(), weights=total_ink.ravel(), minlength=nlab + 1)
+        comp_ink_mean = comp_ink_sum / np.maximum(comp_size, 1)
+        comp_max = np.zeros((nlab + 1, 4), dtype=np.float32)
+        for ci in range(4):
+            sums_ci = np.bincount(labels.ravel(), weights=original[:, :, ci].ravel().astype(np.float32), minlength=nlab + 1)
+            comp_max[:, ci] = sums_ci / np.maximum(comp_size, 1)
+        neutral_ids = (comp_size >= 2) & (comp_ink_mean <= 30.0) & (comp_max[:, 3] <= 8.0)
+        neutral_ids[0] = False
+        neutral_white = neutral_ids[labels]
+        del comp_size, total_ink, comp_ink_sum, comp_ink_mean, comp_max
     white_fill = {ch: np.zeros((h, w), dtype=bool) for ch in CHANNELS}
     white_review = np.zeros((h, w), dtype=bool)
     white_rows = []
@@ -626,6 +610,7 @@ def analyze_image(src: SourceImage, cfg: dict):
     if nlab:
         component_sizes = np.bincount(labels.ravel(), minlength=nlab + 1)
         ring_votes = np.zeros((nlab + 1, 16), dtype=np.int32)
+        ring_ink_votes = np.zeros((nlab + 1, 4), dtype=np.int32)
         radius = int(cfg["white_ring_px"])
         strip_rows = max(64, min(512, 8_000_000 // max(1, w)))
 
@@ -643,6 +628,7 @@ def analyze_image(src: SourceImage, cfg: dict):
                 & ~white_candidate[y0:y1]
                 & foreground[y0:y1]
                 & ~black_mask[y0:y1]
+                & ~green_leaf_mask[y0:y1]
             )
             if not ring.any():
                 continue
@@ -667,6 +653,19 @@ def analyze_image(src: SourceImage, cfg: dict):
                 vote_bins, minlength=(nlab + 1) * 16
             ).reshape(nlab + 1, 16).astype(np.int32)
 
+            # A recipe bit is eligible for white fill only when the corresponding
+            # physical ink is actually present in enough neighboring source pixels.
+            # This prevents a segmentation vote alone from inventing cyan/magenta
+            # on neutral white/ivory flower areas.
+            donor_values = original[y0 + ry, rx, :]
+            ink_present = donor_values >= threshold_sample
+            for ci in range(4):
+                ring_ink_votes[:, ci] += np.bincount(
+                    component_ids[ink_present[:, ci]],
+                    minlength=nlab + 1
+                ).astype(np.int32)
+
+            del donor_values, ink_present
             del dilated, ring, nearest, ry, rx, near_y, near_x, component_ids, signature_code, vote_bins
 
         ring_totals = ring_votes.sum(axis=1)
@@ -684,6 +683,22 @@ def analyze_image(src: SourceImage, cfg: dict):
             & (winning_codes > 0)
         )
         fill_code = np.where(valid_fill, winning_codes, 0).astype(np.uint8)
+        # Neutral white interiors are intentionally left unprinted.
+        valid_fill &= ~neutral_ids
+        fill_code[~valid_fill] = 0
+        # Require real local support for each ink channel before filling the
+        # interior. The fraction threshold avoids activating channels represented
+        # only by isolated edge pixels. K is treated identically to CMY.
+        min_ink_support = max(2, int(cfg["white_min_ring_pixels"] * 0.10))
+        for ci in range(4):
+            bit = (fill_code & (1 << ci)) != 0
+            supported = ring_ink_votes[:, ci] >= min_ink_support
+            fill_code[bit & ~supported] &= np.uint8(~(1 << ci) & 0xFF)
+        # If no physically supported ink remains, leave the component untouched
+        # and send it to REVIEW rather than generating a false color.
+        fill_has_recipe = fill_code > 0
+        valid_fill &= fill_has_recipe
+        fill_code[~valid_fill] = 0
         review_component = (component_sizes >= 2) & ~valid_fill
         white_review = review_component[labels] & white_candidate
 
@@ -721,32 +736,43 @@ def analyze_image(src: SourceImage, cfg: dict):
         plane[low_raise[ch]] = threshold_sample
         plane[low_remove[ch]] = 0
         plane[white_fill[ch]] = threshold_sample
+        # Neutral white object interiors are protected from all CMYK tram.
+        plane[neutral_white] = 0
         # Only apply sparse cleanup when the user explicitly chooses auto-remove.
         plane[sparse_remove[ch]] = 0
 
-    # Black rebuild: K=100% + exactly one of C or M; Y=0.
-    black_labels, nblack = ndi.label(black_mask)
-    black_c = np.zeros((h, w), dtype=bool)
-    black_m = np.zeros((h, w), dtype=bool)
-    black_rows = []
-    if nblack:
-        flat_labels = black_labels.ravel()
-        counts = np.bincount(flat_labels, minlength=nblack + 1)
-        mean_c = np.bincount(flat_labels, weights=original[:, :, 0].ravel(), minlength=nblack + 1) / np.maximum(counts, 1)
-        mean_m = np.bincount(flat_labels, weights=original[:, :, 1].ravel(), minlength=nblack + 1) / np.maximum(counts, 1)
-        use_c = mean_c >= mean_m
-        black_c = use_c[black_labels] & black_mask
-        black_m = (~use_c[black_labels]) & black_mask
-        for lab in range(1, min(nblack, 10000) + 1):
-            black_rows.append((lab, int(counts[lab]), "C" if use_c[lab] else "M",
-                               float(mean_c[lab]), float(mean_m[lab])))
+    # Keep foliage green rather than near-black: retain C+Y, suppress M,
+    # and cap K to the user-selected foliage ceiling.
+    if cfg.get("green_leaf_control", True) and green_leaf_mask.any():
+        k_cap = int(round(float(cfg["green_k_cap_pct"]) * 255.0 / 100.0))
+        processed[:, :, 3][green_leaf_mask] = np.minimum(
+            processed[:, :, 3][green_leaf_mask], k_cap
+        ).astype(np.uint8)
 
-    processed[:, :, 0][black_mask] = 0
-    processed[:, :, 1][black_mask] = 0
-    processed[:, :, 2][black_mask] = 0
-    processed[:, :, 3][black_mask] = 255
-    processed[:, :, 0][black_c] = int(round(cfg["black_support_pct"] * 255 / 100))
-    processed[:, :, 1][black_m] = int(round(cfg["black_support_pct"] * 255 / 100))
+    # Black handling: preserve source CMYK by default.
+    # Optional approved rebuild is strictly K + C, with M=0 and Y=0.
+    black_c = np.zeros((h, w), dtype=bool)
+    black_m = np.zeros((h, w), dtype=bool)  # retained as an empty QA mask for compatibility
+    black_rows = []
+    if cfg.get("rebuild_black", False) and black_mask.any():
+        black_c = black_mask.copy()
+        support_c = int(round(cfg["black_support_pct"] * 255 / 100))
+        processed[:, :, 0][black_mask] = support_c
+        processed[:, :, 1][black_mask] = 0
+        processed[:, :, 2][black_mask] = 0
+        processed[:, :, 3][black_mask] = 255
+        black_rows.append(("BLACK_REBUILD", int(black_mask.sum()), "K+C", support_c, 255))
+
+    # HARD RECIPE GUARANTEE: green foliage is C+Y, with NO M.
+    # Apply after black rebuild because black support can otherwise re-introduce M
+    # on pixels where the black mask overlaps the detected foliage mask.
+    if cfg.get("green_leaf_control", True) and green_leaf_mask.any():
+        processed[:, :, 1][green_leaf_mask] = 0
+        # Keep the selected K ceiling consistent even if black rebuild touched a leaf pixel.
+        k_cap = int(round(float(cfg["green_k_cap_pct"]) * 255.0 / 100.0))
+        processed[:, :, 3][green_leaf_mask] = np.minimum(
+            processed[:, :, 3][green_leaf_mask], k_cap
+        ).astype(np.uint8)
 
     return {
         "original": original, "processed": processed, "rgb": rgb,
@@ -801,6 +827,74 @@ def mask_png_bytes(mask: np.ndarray) -> bytes:
     b = io.BytesIO()
     im.save(b, format="PNG")
     return b.getvalue()
+
+
+
+def quality_audit_single_image(cmyk: np.ndarray, result: dict, tac_limit_pct: float = 300.0):
+    """Kiểm tra một ảnh CMYK sau xử lý; không cần ảnh thứ hai."""
+    arr = np.asarray(cmyk)
+    if arr.ndim != 3 or arr.shape[2] != 4:
+        raise ValueError(f"Ảnh phải có 4 kênh CMYK; shape={arr.shape}.")
+    if arr.dtype != np.uint8:
+        raise ValueError(f"Ảnh phải là uint8; dtype={arr.dtype}.")
+
+    f = arr.astype(np.float32)
+    tac = f.sum(axis=2) * (100.0 / 255.0)
+    rows = []
+    for ci, ch in enumerate(CHANNELS):
+        plane = f[:, :, ci]
+        rows.append({
+            "Kênh": ch,
+            "Trung bình (%)": round(float(plane.mean() / 255 * 100), 2),
+            "Pixel ≥3% (%)": round(float((plane >= 8).mean() * 100), 3),
+            "Pixel ≥50% (%)": round(float((plane >= 128).mean() * 100), 3),
+            "Pixel ≥90% (%)": round(float((plane >= 230).mean() * 100), 3),
+        })
+
+    rgb = np.asarray(make_rgb(arr), dtype=np.uint8).astype(np.int16)
+    spread = rgb.max(axis=2) - rgb.min(axis=2)
+    near_white = (rgb.min(axis=2) >= 238) & (spread <= 18)
+    ink_present = f.max(axis=2) >= 8
+    white_ink_pct = float((near_white & ink_present).sum() / max(1, near_white.sum()) * 100)
+
+    r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+    neon_green = (g >= 170) & ((g-r) >= 45) & ((g-b) >= 25) & ((g-np.minimum(r,b)) >= 55)
+    neon_pct = float(neon_green.mean() * 100)
+    k_heavy_pct = float((f[:, :, 3] >= 230).mean() * 100)
+    tac_over_pct = float((tac > tac_limit_pct).mean() * 100)
+
+    metrics = {
+        "TAC trung bình (%)": round(float(tac.mean()), 2),
+        "TAC P95 (%)": round(float(np.percentile(tac, 95)), 2),
+        "TAC tối đa (%)": round(float(tac.max()), 2),
+        f"Pixel vượt TAC {tac_limit_pct:.0f}% (%)": round(tac_over_pct, 4),
+        "Vùng gần trắng còn mực (%)": round(white_ink_pct, 3),
+        "Vùng xanh neon nghi vấn (%)": round(neon_pct, 3),
+        "Pixel K ≥90% (%)": round(k_heavy_pct, 3),
+        "Pixel tram rải rác REVIEW": sum(int(result["sparse_review"][ch].sum()) for ch in CHANNELS),
+        "Pixel trắng cần REVIEW": int(result["white_review"].sum()),
+        "Pixel lá xanh nhận diện": int(result["green_leaf_mask"].sum()),
+        "Pixel lá xanh còn M > 0": int(((result["processed"][:, :, 1] > 0) & result["green_leaf_mask"]).sum()),
+    }
+
+    findings = []
+    if tac_over_pct > 0:
+        findings.append(("warning", f"Có {tac_over_pct:.4f}% pixel vượt TAC {tac_limit_pct:.0f}%. Cần đối chiếu giới hạn mực theo điều kiện in."))
+    if near_white.any() and white_ink_pct > 2:
+        findings.append(("warning", f"Vùng gần trắng có {white_ink_pct:.2f}% pixel còn mực CMYK; cần duyệt mặt nạ, không tự động xóa màu ngà có chủ ý."))
+    if neon_pct > 0.5:
+        findings.append(("warning", f"Phát hiện {neon_pct:.2f}% vùng có biểu hiện xanh neon trên preview; cần kiểm tra bằng mắt."))
+    if k_heavy_pct > 0.25:
+        findings.append(("warning", f"Có {k_heavy_pct:.2f}% pixel K ≥90%; kiểm tra vùng tối và nguy cơ bết mực."))
+    if metrics["Pixel lá xanh còn M > 0"] > 0:
+        findings.append(("warning", f"LỖI CÔNG THỨC: còn {metrics['Pixel lá xanh còn M > 0']} pixel lá xanh có M > 0."))
+    if metrics["Pixel tram rải rác REVIEW"]:
+        findings.append(("review", f"Còn {metrics['Pixel tram rải rác REVIEW']:,} pixel-kênh tram rải rác chờ REVIEW."))
+    if metrics["Pixel trắng cần REVIEW"]:
+        findings.append(("review", f"Còn {metrics['Pixel trắng cần REVIEW']:,} pixel vùng trắng cần REVIEW."))
+    if not findings:
+        findings.append(("success", "Không có cảnh báo vượt ngưỡng sàng lọc hiện tại; vẫn cần duyệt hình và RIP proof."))
+    return pd.DataFrame(rows), metrics, findings, near_white, neon_green
 
 
 def report_tables(result: dict):
@@ -899,14 +993,24 @@ with st.sidebar:
     )
     black_lum_max = st.slider("Độ sáng RGB tối đa", 0, 255, 100)
     black_sat_max = st.slider("Độ bão hòa RGB tối đa", 0, 255, 100)
-    black_support_pct = st.number_input("Mực hỗ trợ C hoặc M (%)", 0.0, 100.0, 10.0, 0.5)
+    black_support_pct = st.number_input("Mực hỗ trợ C (%) khi tái tạo đen", 0.0, 100.0, 10.0, 0.5)
+    rebuild_black = st.checkbox(
+        "Tái tạo vùng đen theo K + C (M=0, Y=0)",
+        value=False,
+        help="Mặc định giữ nguyên công thức CMYK đen gốc. Chỉ bật khi đã duyệt vùng đen và muốn tái tạo K+C."
+    )
 
     st.divider()
     st.subheader("GREEN LEAF COLOR CONTROL")
     green_leaf_control = st.checkbox(
-        "Ưu tiên lá xanh theo C + Y + K, loại M gây tối",
+        "Ưu tiên lá xanh theo C + Y, hạn chế M và K",
         value=True,
-        help="Chỉ tác động lên vùng được nhận diện là xanh lá; không áp dụng cho hoa, quả hoặc nền."
+        help="C+Y là công thức nền; không tự nâng K. K chỉ được giữ trong giới hạn để lá không bị đen."
+    )
+    green_k_cap_pct = st.slider(
+        "Giới hạn K tối đa trên vùng lá xanh (%)",
+        min_value=0, max_value=60, value=22, step=1,
+        help="K được giới hạn sau xử lý để giữ sắc xanh. Có thể tăng nhẹ nếu lá cần đậm hơn."
     )
 
     st.divider()
@@ -916,7 +1020,7 @@ with st.sidebar:
     sparse_max_component_pct = st.number_input("Tram trung bình tối đa để xem là lẻ tẻ (%)", 0.0, 100.0, 15.0, 0.5)
     sparse_mode = st.radio(
         "Cách xử lý tram rải rác",
-        ["Chỉ đánh dấu REVIEW", "Tự động xóa cụm nhỏ (chỉ bật khi có chỉ định)"],
+        ["Chỉ đánh dấu REVIEW", "Tự động xóa cụm nhỏ (cần kiểm tra kỹ)"],
         index=0
     )
     st.session_state["fdm_auto_remove_sparse"] = (sparse_mode != "Chỉ đánh dấu REVIEW")
@@ -1006,7 +1110,9 @@ cfg = {
     "black_lum_max": black_lum_max,
     "black_sat_max": black_sat_max,
     "black_support_pct": black_support_pct,
+    "rebuild_black": rebuild_black,
     "green_leaf_control": green_leaf_control,
+    "green_k_cap_pct": green_k_cap_pct,
     "sparse_max_component_px": int(sparse_max_component_px),
     "sparse_max_component_pct": sparse_max_component_pct,
 }
@@ -1031,7 +1137,57 @@ src_saved = st.session_state["fdm_src"]
 stats_df, white_df, sparse_df = report_tables(result)
 
 st.divider()
-st.subheader("2. Kết quả phân tích")
+st.subheader("2. KIỂM TRA CHẤT LƯỢNG ẢNH SAU XỬ LÝ")
+st.caption("Kiểm tra một ảnh hiện tại בלבד; không cần tải ảnh thứ hai và không so sánh hai file.")
+tac_limit = st.slider(
+    "Ngưỡng tổng lượng mực TAC để cảnh báo (%)",
+    min_value=200, max_value=400, value=300, step=5,
+    help="Ngưỡng sàng lọc có thể điều chỉnh theo giấy, mực, bản và điều kiện in."
+)
+try:
+    qa_channels, qa_metrics, qa_findings, qa_white_mask, qa_green_mask = quality_audit_single_image(
+        result["processed"], result, tac_limit
+    )
+    q1, q2, q3, q4 = st.columns(4)
+    q1.metric("TAC trung bình", f'{qa_metrics["TAC trung bình (%)"]:.1f}%')
+    q2.metric("TAC P95", f'{qa_metrics["TAC P95 (%)"]:.1f}%')
+    q3.metric("Gần trắng còn mực", f'{qa_metrics["Vùng gần trắng còn mực (%)"]:.2f}%')
+    q4.metric("Xanh neon nghi vấn", f'{qa_metrics["Vùng xanh neon nghi vấn (%)"]:.2f}%')
+
+    qa_left, qa_right = st.columns(2)
+    with qa_left:
+        st.markdown("**Thống kê CMYK của ảnh sau xử lý**")
+        st.dataframe(qa_channels, use_container_width=True, hide_index=True)
+    with qa_right:
+        st.markdown("**Chỉ số kiểm tra bổ sung**")
+        st.dataframe(pd.DataFrame([{"Chỉ số": k, "Kết quả": v} for k, v in qa_metrics.items()]),
+                     use_container_width=True, hide_index=True)
+
+    st.markdown("**Kết luận sàng lọc**")
+    for level, message in qa_findings:
+        if level == "warning":
+            st.warning(message)
+        elif level == "review":
+            st.info(message)
+        else:
+            st.success(message)
+
+    with st.expander("Bản đồ vùng cần kiểm tra trên ảnh hiện tại", expanded=False):
+        ql, qr = st.columns(2)
+        with ql:
+            st.image(qa_white_mask.astype(np.uint8) * 255, caption="Vùng gần trắng – heuristic", clamp=True, use_container_width=True)
+        with qr:
+            st.image(qa_green_mask.astype(np.uint8) * 255, caption="Vùng xanh neon nghi vấn – heuristic", clamp=True, use_container_width=True)
+
+    csv_buffer = io.StringIO()
+    qa_channels.to_csv(csv_buffer, index=False)
+    st.download_button("Tải báo cáo kiểm tra CMYK (CSV)", csv_buffer.getvalue().encode("utf-8-sig"),
+                       file_name="FLEXO_DOT_MASTER_SINGLE_IMAGE_QA.csv", mime="text/csv",
+                       use_container_width=True)
+except Exception as qa_error:
+    st.error(f"Không thể hoàn tất kiểm tra chất lượng: {qa_error}")
+
+st.subheader("3. Kết quả phân tích")
 st.dataframe(stats_df, use_container_width=True, hide_index=True)
 total_white_fill = sum(int(result["white_fill"][ch].sum()) for ch in CHANNELS)
 white_review_pixels = int(result["white_review"].sum())
@@ -1044,7 +1200,7 @@ k2.metric("Pixel trắng cần REVIEW", f"{white_review_pixels:,}")
 k3.metric("Pixel tram rải rác REVIEW", f"{sparse_review_pixels:,}")
 k4.metric("Pixel tram rải rác đã xóa", f"{sparse_removed_pixels:,}")
 
-st.subheader("3. Neon Review")
+st.subheader("4. Neon Review")
 review_masks_full = {}
 for ch in CHANNELS:
     review_masks_full[ch] = (
@@ -1082,7 +1238,7 @@ with tabs[5]:
 with tabs[6]:
     white_review_preview = resize_mask_preview(result["white_review"], preview_size)
     st.image(white_review_preview.astype(np.uint8) * 255, caption="Vùng trắng nội bộ chưa đủ chắc chắn – cần REVIEW", clamp=True, use_container_width=True)
-    st.caption("Vùng được tự động phủ chỉ khi công thức kênh quanh vùng đạt mức đồng thuận đã đặt.")
+    st.caption("Chỉ phủ khi công thức lân cận đồng thuận và từng kênh có đủ pixel mực thực tế hỗ trợ; vùng thiếu bằng chứng được giữ nguyên để REVIEW.")
 with tabs[7]:
     sparse_preview_masks = {
         ch: resize_mask_preview(result["sparse_review"][ch], preview_size)
@@ -1102,7 +1258,7 @@ with tabs[8]:
     st.image(black_preview.astype(np.uint8) * 255, caption="Vùng đen nguồn được đề xuất tái cấu trúc", clamp=True, use_container_width=True)
     st.write(f"K + C: {int(result['black_c'].sum()):,} px · K + M: {int(result['black_m'].sum()):,} px")
 
-st.subheader("4. So sánh ảnh gốc và ảnh sau đề xuất")
+st.subheader("5. Xem trước ảnh gốc và ảnh sau đề xuất")
 col1, col2 = st.columns(2)
 with col1:
     original_preview = Image.fromarray(src_saved.rgb)
@@ -1111,7 +1267,7 @@ with col1:
 with col2:
     st.image(make_rgb(result["processed"]), caption="Ảnh sau đề xuất – preview RGB", use_container_width=True)
 
-st.subheader("5. Kiểm tra vùng trắng nội bộ")
+st.subheader("6. Kiểm tra vùng trắng nội bộ")
 if len(white_df):
     st.dataframe(white_df, use_container_width=True, hide_index=True)
 else:
@@ -1126,7 +1282,7 @@ st.warning(
     "Không tự động chứng nhận file đạt chuẩn flexo. Cần duyệt Neon Review, separations và RIP proof trước sản xuất."
 )
 
-st.subheader("6. Xuất kết quả sau khi duyệt")
+st.subheader("7. Xuất kết quả sau khi duyệt")
 if not src_saved.exact_cmyk:
     st.error("Nguồn không được xác nhận là TIFF CMYK Separated. Chỉ xuất preview/báo cáo; không xuất làm bản tách mực sản xuất.")
 elif not src_saved.export_safe:

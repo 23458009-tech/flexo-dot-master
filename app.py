@@ -20,7 +20,7 @@ from PIL import Image
 from scipy import ndimage as ndi
 from skimage.segmentation import slic
 
-APP_VERSION = "3.0.2.8 BRIGHT TRAM GUARD – REVIEW FIRST"
+APP_VERSION = "3.0.2.9 AUTO REPAIR – BRIGHT TRAM GUARD"
 CHANNELS = ("C", "M", "Y", "K")
 NEON = {
     "C": (0, 235, 255),
@@ -697,10 +697,31 @@ def analyze_image(src: SourceImage, cfg: dict):
             bit = (fill_code & (1 << ci)) != 0
             supported = ring_ink_votes[:, ci] >= min_ink_support
             fill_code[bit & ~supported] &= np.uint8(~(1 << ci) & 0xFF)
-        # If no physically supported ink remains, leave the component untouched
-        # and send it to REVIEW rather than generating a false color.
-        fill_has_recipe = fill_code > 0
-        valid_fill &= fill_has_recipe
+        # AUTO-REPAIR FALLBACK:
+        # If the dominant recipe vote is ambiguous, infer the minimum-dot
+        # recipe from actual CMYK ink physically present in the local ring.
+        # This does NOT use RGB appearance and does NOT invent a channel:
+        # a channel is eligible only when enough neighboring source pixels
+        # contain that ink at/above the minimum-dot threshold.
+        fallback_components = np.flatnonzero(
+            (component_sizes >= 2) & ~valid_fill & (ring_totals > 0)
+        )
+        fallback_count = 0
+        for cid in fallback_components:
+            local_total = int(ring_totals[cid])
+            min_votes = max(2, int(math.ceil(local_total * 0.03)))
+            supported_channels = [
+                ci for ci in range(4)
+                if int(ring_ink_votes[cid, ci]) >= min_votes
+            ]
+            if supported_channels:
+                fallback_code = 0
+                for ci in supported_channels:
+                    fallback_code |= (1 << ci)
+                fill_code[cid] = np.uint8(fallback_code)
+                valid_fill[cid] = True
+                fallback_count += 1
+
         fill_code[~valid_fill] = 0
         review_component = (component_sizes >= 2) & ~valid_fill
         white_review = review_component[labels] & white_candidate
@@ -712,8 +733,12 @@ def analyze_image(src: SourceImage, cfg: dict):
         for cid in np.flatnonzero(component_sizes >= 2)[:10000]:
             code = int(winning_codes[cid]) if ring_totals[cid] else 0
             signature = tuple(bool(code & (1 << ci)) for ci in range(4))
-            status = "FILL" if valid_fill[cid] else (
-                "REVIEW_AMBIGUOUS" if ring_totals[cid] else "REVIEW_RING_TOO_SMALL"
+            status = (
+                "AUTO_REPAIR_LOCAL_INK" if valid_fill[cid] and
+                (int(ring_votes[cid].max()) / max(1, int(ring_totals[cid])) < float(cfg["white_consensus"]))
+                else ("FILL" if valid_fill[cid] else (
+                    "REVIEW_AMBIGUOUS" if ring_totals[cid] else "REVIEW_RING_TOO_SMALL"
+                ))
             )
             white_rows.append((
                 int(cid), int(component_sizes[cid]), float(consistency[cid]), status, signature
@@ -1297,7 +1322,7 @@ elif not src_saved.export_safe:
     st.error("Nguồn không phải CMYK 8-bit. Để bảo toàn độ sâu bit, V2.9 khóa xuất TIFF sản xuất từ bản phân tích 8-bit.")
 elif bright_review_count > 0:
     st.error(
-        f"CHƯA ĐƯỢC XUẤT TIFF: còn {bright_review_count:,} pixel vùng sáng bên trong đối tượng chưa xác định chắc chắn công thức mực. "
+        f"CHƯA ĐƯỢC XUẤT TIFF: sau tự sửa vẫn còn {bright_review_count:,} pixel vùng sáng nội bộ không có đủ bằng chứng mực CMYK lân cận. "
         "Cần xử lý/duyệt các vùng REVIEW trước; không được xuất file có vùng sáng nội bộ bị mất tram."
     )
 else:

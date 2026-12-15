@@ -20,7 +20,7 @@ from PIL import Image
 from scipy import ndimage as ndi
 from skimage.segmentation import slic
 
-APP_VERSION = "3.0.2.7 PROCESS ENGINE – REVIEW FIRST"
+APP_VERSION = "3.0.2.8 BRIGHT TRAM GUARD – REVIEW FIRST"
 CHANNELS = ("C", "M", "Y", "K")
 NEON = {
     "C": (0, 235, 255),
@@ -586,9 +586,8 @@ def analyze_image(src: SourceImage, cfg: dict):
     # This replaces one full-image dilation/scan per white component.
     white_candidate = nearwhite & ~background
     labels, nlab = ndi.label(white_candidate)
-    # Protect genuinely neutral white interiors: when the component's mean total
-    # device ink is very low, do not borrow a neighboring color recipe and clear
-    # residual low-level CMYK dots inside that white component.
+    # Diagnostic classification only. This mask must never clear interior tram:
+    # bright interior regions follow the locally supported surrounding recipe.
     neutral_white = np.zeros((h, w), dtype=bool)
     if nlab:
         comp_size = np.bincount(labels.ravel(), minlength=nlab + 1)
@@ -683,8 +682,12 @@ def analyze_image(src: SourceImage, cfg: dict):
             & (winning_codes > 0)
         )
         fill_code = np.where(valid_fill, winning_codes, 0).astype(np.uint8)
-        # Neutral white interiors are intentionally left unprinted.
-        valid_fill &= ~neutral_ids
+        # BRIGHT-TRAM GUARD:
+        # Do not suppress a white/bright interior merely because its average
+        # source ink is low. If a local surrounding recipe is sufficiently
+        # supported, the interior receives that recipe at the minimum-dot level.
+        # If support is insufficient, it remains REVIEW and must not be silently
+        # converted to unprinted white.
         fill_code[~valid_fill] = 0
         # Require real local support for each ink channel before filling the
         # interior. The fraction threshold avoids activating channels represented
@@ -736,8 +739,8 @@ def analyze_image(src: SourceImage, cfg: dict):
         plane[low_raise[ch]] = threshold_sample
         plane[low_remove[ch]] = 0
         plane[white_fill[ch]] = threshold_sample
-        # Neutral white object interiors are protected from all CMYK tram.
-        plane[neutral_white] = 0
+        # No neutral-white clearing: bright interior pixels must retain or
+        # recover the locally supported ink recipe at the configured minimum.
         # Only apply sparse cleanup when the user explicitly chooses auto-remove.
         plane[sparse_remove[ch]] = 0
 
@@ -963,6 +966,10 @@ def build_bundle(src, result, stats_df, white_df, sparse_df):
 # ------------------------------- USER INTERFACE ------------------------------
 st.title("🖨️ FLEXO DOT MASTER")
 st.caption(f"V{APP_VERSION} · CMYK Pixel Inspection · Internal White Fill · Adaptive Dot Cleanup · Neon Review")
+st.warning(
+    "BRIGHT-TRAM GUARD: vùng sáng/trắng nằm bên trong đối tượng không bị xóa tram vì lý do trung tính. "
+    "Chỉ phủ tối thiểu 3% trên kênh có bằng chứng công thức mực lân cận; vùng không đủ bằng chứng được REVIEW và khóa xuất TIFF."
+)
 
 with st.sidebar:
     st.header("Thiết lập phân tích")
@@ -1283,13 +1290,19 @@ st.warning(
 )
 
 st.subheader("7. Xuất kết quả sau khi duyệt")
+bright_review_count = int(result["white_review"].sum())
 if not src_saved.exact_cmyk:
     st.error("Nguồn không được xác nhận là TIFF CMYK Separated. Chỉ xuất preview/báo cáo; không xuất làm bản tách mực sản xuất.")
 elif not src_saved.export_safe:
     st.error("Nguồn không phải CMYK 8-bit. Để bảo toàn độ sâu bit, V2.9 khóa xuất TIFF sản xuất từ bản phân tích 8-bit.")
+elif bright_review_count > 0:
+    st.error(
+        f"CHƯA ĐƯỢC XUẤT TIFF: còn {bright_review_count:,} pixel vùng sáng bên trong đối tượng chưa xác định chắc chắn công thức mực. "
+        "Cần xử lý/duyệt các vùng REVIEW trước; không được xuất file có vùng sáng nội bộ bị mất tram."
+    )
 else:
     approved = st.checkbox(
-        "Tôi đã duyệt Neon Review. Tôi hiểu rằng vùng trắng REVIEW chưa được tự động phủ và tram rải rác mặc định chỉ được đánh dấu.",
+        "Tôi đã duyệt Neon Review. Vùng sáng nội bộ đã có công thức mực được hỗ trợ; tram rải rác mặc định chỉ được đánh dấu.",
         key="fdm_approve_export"
     )
     if approved:

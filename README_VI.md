@@ -1,35 +1,21 @@
-# FLEXO DOT MASTER V3.0.2.7 – PROCESS ENGINE
+# FLEXO DOT MASTER V3.0.2.8 – BRIGHT TRAM GUARD
 
-Đây là ứng dụng **xử lý dữ liệu ảnh TIFF CMYK thực tế**, không phải công cụ so sánh hai file.
+## Mục tiêu
+Ngăn vùng sáng/trắng nằm bên trong đối tượng bị xóa tram về 0% do nhánh `neutral_white`.
 
-## Chức năng
-1. Đọc TIFF CMYK Separated 8-bit (ưu tiên) và ảnh raster/PDF để REVIEW.
-2. Phân tích recipe CMYK theo vùng.
-3. Nâng tram dương dưới ngưỡng lên ngưỡng tối thiểu trên các kênh thuộc recipe đã nhận diện.
-4. Xử lý vùng trắng nội bộ theo cơ chế hỗ trợ mực lân cận; vùng không đủ bằng chứng chuyển REVIEW.
-5. Lá xanh: recipe C+Y, khóa M=0 trên vùng nhận diện; K được giới hạn theo thông số.
-6. Tram rải rác: mặc định chỉ REVIEW, không tự xóa.
-7. Đen: mặc định bảo toàn công thức CMYK gốc. Chỉ tái tạo khi người vận hành chủ động bật, khi đó công thức là K+C, M=0, Y=0.
-8. Xuất TIFF CMYK và gói ZIP gồm TIFF, mask neon, báo cáo CSV.
+## Quy tắc
+- Vùng sáng nội bộ được phép nhận công thức mực cục bộ khi công thức đó có đủ bằng chứng từ vùng lân cận.
+- Kênh được phủ được đặt tối thiểu theo ngưỡng cấu hình (mặc định 3% = 8/255).
+- Không tự thêm kênh không có bằng chứng hỗ trợ.
+- Lá xanh vẫn theo C+Y, M=0; không ép K.
+- Nền trắng liên thông với biên ảnh vẫn được phân loại là nền và giữ 0%.
+- Vùng sáng nội bộ không đủ bằng chứng công thức sẽ được đánh dấu REVIEW và khóa xuất TIFF để tránh xuất bản có vùng sáng mất tram.
 
-## Cài đặt và chạy
+## Chạy
 ```bash
 pip install -r requirements.txt
 streamlit run app.py
 ```
 
-## Quy trình chạy dữ liệu
-- Tải TIFF gốc.
-- Điều chỉnh ngưỡng tram (mặc định 3%).
-- Nhấn **PHÂN TÍCH CMYK** để chạy engine xử lý.
-- Kiểm tra các mask neon, vùng trắng REVIEW, vùng tram rải rác.
-- Chỉ sau khi duyệt, tải TIFF CMYK đã xử lý.
-
-## Các thay đổi an toàn so với V3.0.2.6
-- Tram rải rác chuyển về mặc định REVIEW-only; không tự xóa.
-- Công thức đen gốc được giữ nguyên mặc định; bỏ hành vi tự ghi đè đen thành K+M/C.
-- Tùy chọn tái tạo đen nếu bật chỉ dùng K+C, M=0, Y=0.
-- Lá xanh vẫn theo C+Y, M=0; không tự nâng K trên toàn vùng lá.
-
-## Giới hạn
-Recipe map vẫn là nhận diện tự động theo vùng; các vùng không chắc chắn cần người vận hành duyệt. QA trong app là sàng lọc kỹ thuật, không thay thế proof/RIP test và duyệt bản in.
+## Lưu ý kiểm định
+Bản này đã được kiểm tra cú pháp Python. Chưa được xác nhận bằng RIP proof hoặc thử nghiệm in thực tế.
